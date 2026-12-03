@@ -386,6 +386,9 @@ export type ClientMessage =
       watch?: boolean;
     }
   | {
+      kind: 'PING';
+    }
+  | {
       kind: 'CHECKPOINT_KEY_SHARE';
       hostEpoch: number;
       seq: number;
@@ -450,6 +453,9 @@ export type HostMessage =
   | {
       kind: 'ROOM_STATUS';
       payload: RoomStatusPayload;
+    }
+  | {
+      kind: 'PONG';
     }
   | {
       kind: 'SECRET_STATE';

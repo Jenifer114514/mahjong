@@ -26,6 +26,8 @@ export interface Table3DRonEffect {
 export interface Table3DCallbacks {
   onClickHandTile?: (tileId: string) => void;
   onClickTableVoid?: () => void;
+  /** WebGL コンテキスト喪失が連続発生または復旧不能になったときの 2D フォールバック通知 */
+  onContextLostPermanent?: () => void;
 }
 
 export interface Table3DSyncParams {
@@ -248,7 +250,8 @@ function mat4Invert(m: Float32Array): Float32Array | null {
   return out;
 }
 
-function mat4Compose(
+function mat4ComposeInto(
+  m: Float32Array,
   tx: number,
   ty: number,
   tz: number,
@@ -276,7 +279,6 @@ function mat4Compose(
   const m12 = -sxr * sz;
   const m22 = cy * cx * sz;
 
-  const m = new Float32Array(16);
   m[0] = m00; m[1] = m10; m[2] = m20; m[3] = 0;
   m[4] = m01; m[5] = m11; m[6] = m21; m[7] = 0;
   m[8] = m02; m[9] = m12; m[10] = m22; m[11] = 0;
@@ -960,6 +962,8 @@ export class Mahjong3DScene {
   private readonly consoleCtx: CanvasRenderingContext2D;
   private consoleTex!: WebGLTexture;
   private consoleDirty = true;
+  private consoleAllocated = false;
+  private lastConsoleSignature = '';
 
   private params: Table3DSyncParams | null = null;
   private callbacks: Table3DCallbacks = {};
@@ -974,8 +978,14 @@ export class Mahjong3DScene {
   private throwAnims: ThrowAnimState[] = [];
   private drawAnims: DrawAnimState[] = [];
   private doraFlipAnims: DoraFlipAnimState[] = [];
-  private animQueue: DrawRequest[] = [];
+  private boxQueue: DrawRequest[] = [];
+  private tileQueue: DrawRequest[] = [];
+  private shadowQueue: DrawRequest[] = [];
   private auraQueue: DrawRequest[] = [];
+  private readonly mat4Pool: Float32Array[] = [];
+  private mat4Cursor = 0;
+  private readonly cmdPool: DrawRequest[] = [];
+  private cmdCursor = 0;
 
   private cameraPreset: Table3DCameraPreset = 'standard';
   private userYawOffset = 0;
@@ -1004,6 +1014,11 @@ export class Mahjong3DScene {
   private paused = true;
   private destroyed = false;
   private contextLost = false;
+  private contextLostEvents = 0;
+  private lastContextLostAt = 0;
+  private needsRender = true;
+  private lastRenderWallTime = -1;
+  private hasActiveLerp = false;
   private lastTickTime = 0;
   private elapsed = 0;
   private activeDoraKinds = new Set<TileKind>();
@@ -1018,17 +1033,36 @@ export class Mahjong3DScene {
   private readonly onPointerLeaveBound = () => {
     this.hoveredTileId = null;
     this.canvas.style.cursor = 'default';
+    this.needsRender = true;
   };
   private readonly onDoubleClickBound = () => this.resetCamera();
   private readonly onContextLostBound = (e: Event) => {
     e.preventDefault();
     this.contextLost = true;
+    const nowMs = Date.now();
+    if (nowMs - this.lastContextLostAt < 60_000) {
+      this.contextLostEvents++;
+    } else {
+      this.contextLostEvents = 1;
+    }
+    this.lastContextLostAt = nowMs;
+    if (this.contextLostEvents >= 3) {
+      this.callbacks.onContextLostPermanent?.();
+    }
   };
   private readonly onContextRestoredBound = () => {
     if (this.destroyed) return;
-    this.contextLost = false;
-    this.initGlResources();
-    this.consoleDirty = true;
+    try {
+      this.contextLost = false;
+      this.initGlResources();
+      this.consoleAllocated = false;
+      this.lastConsoleSignature = '';
+      this.consoleDirty = true;
+      this.needsRender = true;
+    } catch {
+      this.contextLost = true;
+      this.callbacks.onContextLostPermanent?.();
+    }
   };
 
   static tryCreate(callbacks: Table3DCallbacks = {}): Mahjong3DScene | null {
@@ -1182,7 +1216,10 @@ export class Mahjong3DScene {
     this.canvas.addEventListener('webglcontextrestored', this.onContextRestoredBound);
 
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.syncCanvasSize());
+      this.resizeObserver = new ResizeObserver(() => {
+        this.syncCanvasSize();
+        this.needsRender = true;
+      });
       this.resizeObserver.observe(this.canvas);
     }
   }
@@ -1192,16 +1229,21 @@ export class Mahjong3DScene {
   }
 
   setSelectedTileId(tileId: string | null): void {
-    this.selectedTileId = tileId;
+    if (this.selectedTileId !== tileId) {
+      this.selectedTileId = tileId;
+      this.needsRender = true;
+    }
   }
 
   setCallPreviewTileIds(tileIds: readonly string[]): void {
     this.callPreviewTileIds = new Set(tileIds);
+    this.needsRender = true;
   }
 
   resetCamera(): void {
     this.userYawOffset = 0;
     this.userPitchOffset = 0;
+    this.needsRender = true;
   }
 
   pause(): void {
@@ -1214,6 +1256,7 @@ export class Mahjong3DScene {
 
   resume(): void {
     if (this.destroyed) return;
+    this.needsRender = true;
     if (!this.paused && this.rafId !== null) return;
     this.paused = false;
     this.startLoop();
@@ -1225,8 +1268,17 @@ export class Mahjong3DScene {
     if (!nextParams.view.myCallOptions) {
       this.callPreviewTileIds.clear();
     }
+    if (
+      nextParams.view.phase === 'round_end' ||
+      nextParams.view.phase === 'finished'
+    ) {
+      this.hoveredTileId = null;
+      this.selectProgress.clear();
+      this.hoverProgress.clear();
+      this.callPreviewProgress.clear();
+    }
     this.cameraPreset = nextParams.cameraPreset;
-    this.consoleDirty = true;
+    this.needsRender = true;
 
     const view = nextParams.view;
     const round = view.round;
@@ -1255,7 +1307,9 @@ export class Mahjong3DScene {
       this.doraFlipAnims.length = 0;
       this.selectProgress.clear();
       this.hoverProgress.clear();
+      this.callPreviewProgress.clear();
       this.lastSelfTilePos.clear();
+      this.consoleDirty = true;
     }
 
     // 直前の鳴き・副露で最後の捨て牌が既に回収された場合を考慮して存在チェック
@@ -1415,14 +1469,23 @@ export class Mahjong3DScene {
   }
 
   private syncCanvasSize(): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(rawDpr, 1.75);
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width < 1 || rect.height < 1) return;
-    const w = Math.max(1, Math.round(rect.width * dpr));
-    const h = Math.max(1, Math.round(rect.height * dpr));
+    let w = Math.max(1, Math.round(rect.width * dpr));
+    let h = Math.max(1, Math.round(rect.height * dpr));
+    const maxPixels = 2_304_000;
+    const totalPixels = w * h;
+    if (totalPixels > maxPixels) {
+      const scale = Math.sqrt(maxPixels / totalPixels);
+      w = Math.max(1, Math.round(w * scale));
+      h = Math.max(1, Math.round(h * scale));
+    }
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
+      this.needsRender = true;
     }
   }
 
@@ -1441,21 +1504,113 @@ export class Mahjong3DScene {
     return 0;
   }
 
+  private composeMat(
+    tx: number,
+    ty: number,
+    tz: number,
+    rx: number,
+    ry: number,
+    rz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+  ): Float32Array {
+    let m = this.mat4Pool[this.mat4Cursor];
+    if (!m) {
+      m = new Float32Array(16);
+      this.mat4Pool.push(m);
+    }
+    this.mat4Cursor++;
+    return mat4ComposeInto(m, tx, ty, tz, rx, ry, rz, sx, sy, sz);
+  }
+
+  private allocCmd(): DrawRequest {
+    let cmd = this.cmdPool[this.cmdCursor];
+    if (!cmd) {
+      cmd = {
+        mesh: this.tileMesh,
+        model: this.viewProjMatrix,
+        color: [1, 1, 1, 1],
+        uvRect: [0, 0, 1, 1],
+        useAtlas: 0,
+        useConsole: 0,
+        backTone: 0,
+        highlight: 0,
+        emissive: 0,
+        doraGlow: 0,
+        additive: false,
+      };
+      this.cmdPool.push(cmd);
+    }
+    this.cmdCursor++;
+    return cmd;
+  }
+
   private pushDoraAura(model: Float32Array, doraGlow: number): void {
     if (doraGlow < 0.5) return;
-    this.auraQueue.push({
-      mesh: this.shadowMesh,
-      model,
-      color: [1, 1, 1, 1],
-      uvRect: [0, 0, 1, 1],
-      useAtlas: 0,
-      useConsole: 0,
-      backTone: 0,
-      highlight: 0,
-      emissive: 0,
-      doraGlow,
-      additive: true,
-    });
+    const cmd = this.allocCmd();
+    cmd.mesh = this.shadowMesh;
+    cmd.model = model;
+    cmd.color[0] = 1; cmd.color[1] = 1; cmd.color[2] = 1; cmd.color[3] = 1;
+    cmd.uvRect[0] = 0; cmd.uvRect[1] = 0; cmd.uvRect[2] = 1; cmd.uvRect[3] = 1;
+    cmd.useAtlas = 0;
+    cmd.useConsole = 0;
+    cmd.backTone = 0;
+    cmd.highlight = 0;
+    cmd.emissive = 0;
+    cmd.doraGlow = doraGlow;
+    cmd.additive = true;
+    this.auraQueue.push(cmd);
+  }
+
+  private shouldRenderFrame(now: number): boolean {
+    if (this.needsRender) return true;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return false;
+    }
+
+    const ronAge =
+      this.ronEffectStartTime !== null && this.params?.ronEffect
+        ? Math.max(0, now - this.ronEffectStartTime)
+        : -1;
+    const basePitch =
+      this.cameraPreset === 'high'
+        ? deg(60)
+        : this.cameraPreset === 'low'
+          ? deg(38)
+          : deg(47);
+    const targetPitch = Math.max(
+      deg(31),
+      Math.min(deg(68), basePitch + this.userPitchOffset),
+    );
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    const aspect = w > 0 && h > 0 ? w / h : 16 / 9;
+    const targetZoom = this.computeTargetZoom(aspect);
+    const cameraAnimating =
+      Math.abs(targetPitch - this.currentPitch) > 0.0005 ||
+      Math.abs(this.userYawOffset - this.currentYaw) > 0.0005 ||
+      Math.abs(targetZoom - this.currentZoom) > 0.0005;
+
+    const hasActiveAnim =
+      this.dragging ||
+      this.hasActiveLerp ||
+      cameraAnimating ||
+      this.throwAnims.length > 0 ||
+      this.drawAnims.length > 0 ||
+      this.doraFlipAnims.length > 0 ||
+      (ronAge >= 0 && ronAge < 1.7);
+
+    if (hasActiveAnim) return true;
+
+    const phase = this.params?.view.phase;
+    if (phase === 'round_end' || phase === 'finished') {
+      return false;
+    }
+
+    // 長考待機中などのアイドル時は約 25fps にスロットリングして GPU 負荷を大幅削減
+    if (this.lastRenderWallTime < 0) return true;
+    return now - this.lastRenderWallTime >= 0.04;
   }
 
   private startLoop(): void {
@@ -1471,7 +1626,9 @@ export class Mahjong3DScene {
       const dt = Math.min(0.05, Math.max(0, now - this.lastTickTime));
       this.lastTickTime = now;
       this.elapsed += dt;
-      if (!this.contextLost && this.params) {
+      if (!this.contextLost && this.params && this.shouldRenderFrame(now)) {
+        this.needsRender = false;
+        this.lastRenderWallTime = now;
         this.renderFrame(now, dt);
       }
       this.rafId = requestAnimationFrame(step);
@@ -1597,6 +1754,7 @@ export class Mahjong3DScene {
           deg(-12),
           Math.min(deg(16), this.dragStartPitch + (e.clientY - this.dragStartY) * 0.004),
         );
+        this.needsRender = true;
       }
       this.canvas.style.cursor = this.dragMoved ? 'grabbing' : 'default';
       return;
@@ -1607,7 +1765,11 @@ export class Mahjong3DScene {
       const box = hitId
         ? this.handHitBoxes.find((b) => b.tileId === hitId)
         : undefined;
-      this.hoveredTileId = box?.clickable ? hitId : null;
+      const nextHover = box?.clickable ? hitId : null;
+      if (nextHover !== this.hoveredTileId) {
+        this.hoveredTileId = nextHover;
+        this.needsRender = true;
+      }
       this.canvas.style.cursor = this.hoveredTileId ? 'pointer' : 'default';
     }
   }
@@ -1643,12 +1805,34 @@ export class Mahjong3DScene {
   }
 
   // ==================================================
-  // 中央デジタルコンソール（1024×1024 Canvas2D → GPU）
+  // 中央デジタルコンソール（1024×1024 Canvas2D → GPU、差分時のみ texSubImage2D）
   // ==================================================
+  private buildConsoleSignature(view: StateView): string {
+    const round = view.round;
+    const roundPart = round
+      ? `${round.roundWind}:${round.kyokuNumber}:${round.remainingWallCount}:${round.honba}:${view.kyotakuCount}`
+      : 'noround';
+    const bySide = this.getPlayersBySide(view);
+    const sides: SeatSide3D[] = ['self', 'right', 'top', 'left'];
+    let seatPart = '';
+    for (const side of sides) {
+      const p = bySide.get(side);
+      if (p) {
+        seatPart += `|${side}:${p.seatWind ?? ''}:${p.isDealer ? 1 : 0}:${p.score}:${p.isCurrentTurn ? 1 : 0}`;
+      }
+    }
+    return roundPart + seatPart;
+  }
+
   private updateConsoleTexture(): void {
-    if (!this.consoleDirty || !this.params) return;
-    this.consoleDirty = false;
+    if (!this.params) return;
     const { view } = this.params;
+    const sig = this.buildConsoleSignature(view);
+    if (this.consoleAllocated && !this.consoleDirty && sig === this.lastConsoleSignature) {
+      return;
+    }
+    this.consoleDirty = false;
+    this.lastConsoleSignature = sig;
     const ctx = this.consoleCtx;
     const W = this.consoleCanvas.width;
     const H = this.consoleCanvas.height;
@@ -1814,14 +1998,27 @@ export class Mahjong3DScene {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.consoleTex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      this.consoleCanvas,
-    );
+    if (this.consoleAllocated && typeof gl.texSubImage2D === 'function') {
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        this.consoleCanvas,
+      );
+    } else {
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        this.consoleCanvas,
+      );
+      this.consoleAllocated = true;
+    }
     gl.generateMipmap(gl.TEXTURE_2D);
   }
 
@@ -1845,18 +2042,24 @@ export class Mahjong3DScene {
         : opts.doraGlow
           ? 1
           : 0;
-    this.animQueue.push({
-      mesh: this.tileMesh,
-      model,
-      color: opts.tint ?? [1, 1, 1, 1],
-      uvRect,
-      useAtlas: opts.useAtlas === false ? 0 : 1,
-      useConsole: 0,
-      backTone: opts.backTone ?? 0,
-      highlight: opts.highlight ?? 0,
-      emissive: 0,
-      doraGlow: glowVal,
-    });
+    const cmd = this.allocCmd();
+    cmd.mesh = this.tileMesh;
+    cmd.model = model;
+    const tint = opts.tint;
+    if (tint) {
+      cmd.color[0] = tint[0]; cmd.color[1] = tint[1]; cmd.color[2] = tint[2]; cmd.color[3] = tint[3];
+    } else {
+      cmd.color[0] = 1; cmd.color[1] = 1; cmd.color[2] = 1; cmd.color[3] = 1;
+    }
+    cmd.uvRect[0] = uvRect[0]; cmd.uvRect[1] = uvRect[1]; cmd.uvRect[2] = uvRect[2]; cmd.uvRect[3] = uvRect[3];
+    cmd.useAtlas = opts.useAtlas === false ? 0 : 1;
+    cmd.useConsole = 0;
+    cmd.backTone = opts.backTone ?? 0;
+    cmd.highlight = opts.highlight ?? 0;
+    cmd.emissive = 0;
+    cmd.doraGlow = glowVal;
+    cmd.additive = false;
+    this.tileQueue.push(cmd);
   }
 
   private drawTileWithShadow(
@@ -1881,31 +2084,36 @@ export class Mahjong3DScene {
         : opts.doraGlow
           ? 1
           : 0;
-    this.animQueue.push({
-      mesh: this.shadowMesh,
-      model: mat4Compose(
-        tx + 0.03,
-        0.003,
-        tz + 0.04,
-        0,
-        ry,
-        0,
-        TILE_W * scale * 1.15,
-        1,
-        TILE_H * scale * 1.15,
-      ),
-      color: [0.02, 0.04, 0.08, opts.shadowAlpha ?? 0.36],
-      uvRect: [0, 0, 1, 1],
-      useAtlas: 0,
-      useConsole: 0,
-      backTone: 0,
-      highlight: 0,
-      emissive: 0,
-      doraGlow: 0,
-    });
+    const shadowCmd = this.allocCmd();
+    shadowCmd.mesh = this.shadowMesh;
+    shadowCmd.model = this.composeMat(
+      tx + 0.03,
+      0.003,
+      tz + 0.04,
+      0,
+      ry,
+      0,
+      TILE_W * scale * 1.15,
+      1,
+      TILE_H * scale * 1.15,
+    );
+    shadowCmd.color[0] = 0.02;
+    shadowCmd.color[1] = 0.04;
+    shadowCmd.color[2] = 0.08;
+    shadowCmd.color[3] = opts.shadowAlpha ?? 0.36;
+    shadowCmd.uvRect[0] = 0; shadowCmd.uvRect[1] = 0; shadowCmd.uvRect[2] = 1; shadowCmd.uvRect[3] = 1;
+    shadowCmd.useAtlas = 0;
+    shadowCmd.useConsole = 0;
+    shadowCmd.backTone = 0;
+    shadowCmd.highlight = 0;
+    shadowCmd.emissive = 0;
+    shadowCmd.doraGlow = 0;
+    shadowCmd.additive = false;
+    this.shadowQueue.push(shadowCmd);
+
     if (glowVal > 0.5) {
       this.pushDoraAura(
-        mat4Compose(
+        this.composeMat(
           tx,
           opts.auraY ?? 0.012,
           tz,
@@ -1927,18 +2135,19 @@ export class Mahjong3DScene {
     color: [number, number, number, number],
     opts: { emissive?: number; useConsole?: boolean } = {},
   ): void {
-    this.animQueue.push({
-      mesh: opts.useConsole ? this.consoleDeckMesh : this.boxMesh,
-      model,
-      color,
-      uvRect: [0, 0, 1, 1],
-      useAtlas: 0,
-      useConsole: opts.useConsole ? 1 : 0,
-      backTone: 0,
-      highlight: 0,
-      emissive: opts.emissive ?? 0,
-      doraGlow: 0,
-    });
+    const cmd = this.allocCmd();
+    cmd.mesh = opts.useConsole ? this.consoleDeckMesh : this.boxMesh;
+    cmd.model = model;
+    cmd.color[0] = color[0]; cmd.color[1] = color[1]; cmd.color[2] = color[2]; cmd.color[3] = color[3];
+    cmd.uvRect[0] = 0; cmd.uvRect[1] = 0; cmd.uvRect[2] = 1; cmd.uvRect[3] = 1;
+    cmd.useAtlas = 0;
+    cmd.useConsole = opts.useConsole ? 1 : 0;
+    cmd.backTone = 0;
+    cmd.highlight = 0;
+    cmd.emissive = opts.emissive ?? 0;
+    cmd.doraGlow = 0;
+    cmd.additive = false;
+    this.boxQueue.push(cmd);
   }
 
   private renderFrame(now: number, dt: number): void {
@@ -1985,6 +2194,9 @@ export class Mahjong3DScene {
     this.currentPitch += (targetPitch - this.currentPitch) * lerp;
     this.currentYaw += (targetYaw - this.currentYaw) * lerp;
     this.currentZoom += (targetZoom - this.currentZoom) * lerp;
+    if (Math.abs(targetPitch - this.currentPitch) < 1e-4) this.currentPitch = targetPitch;
+    if (Math.abs(targetYaw - this.currentYaw) < 1e-4) this.currentYaw = targetYaw;
+    if (Math.abs(targetZoom - this.currentZoom) < 1e-4) this.currentZoom = targetZoom;
 
     const ronAge =
       this.ronEffectStartTime !== null && params.ronEffect
@@ -2012,17 +2224,24 @@ export class Mahjong3DScene {
     const hDist = Math.cos(this.currentPitch) * dist;
     const ex = Math.sin(this.currentYaw) * hDist + target[0];
     const ez = Math.cos(this.currentYaw) * hDist + target[2];
-    this.camPos = [ex, ey, ez];
+    this.camPos[0] = ex;
+    this.camPos[1] = ey;
+    this.camPos[2] = ez;
 
     const proj = mat4Perspective(deg(40), aspect, 0.5, 100);
     const viewMat = mat4LookAt(this.camPos, target, [0, 1, 0]);
     this.viewProjMatrix = mat4Multiply(proj, viewMat);
     this.invViewProjMatrix = mat4Invert(this.viewProjMatrix);
 
-    // シーン構築
-    this.animQueue.length = 0;
+    // シーン構築（行列・コマンドプールをリセットして毎フレームのアロケーションゼロを実現）
+    this.mat4Cursor = 0;
+    this.cmdCursor = 0;
+    this.boxQueue.length = 0;
+    this.tileQueue.length = 0;
+    this.shadowQueue.length = 0;
     this.auraQueue.length = 0;
     this.handHitBoxes.length = 0;
+    this.hasActiveLerp = false;
     this.populateScene(params, now, dt);
 
     // GPU へ描画
@@ -2043,20 +2262,40 @@ export class Mahjong3DScene {
     gl.bindTexture(gl.TEXTURE_2D, this.consoleTex);
     gl.uniform1i(this.uConsoleTex, 1);
 
+    // ステート＆Uniform キャッシュ（フレーム頭で毎回リセットし初回必ず送信）
     let lastVao: WebGLVertexArrayObject | null = null;
+    let lastBlendMode = -1; // 0: off, 1: alpha, 2: additive
+    let lastDepthMask: number = -1; // 0: false, 1: true
+    let lastUseAtlas = Number.NaN;
+    let lastUseConsole = Number.NaN;
+    let lastBackTone = Number.NaN;
+    let lastHighlight = Number.NaN;
+    let lastEmissive = Number.NaN;
+    let lastDoraGlow = Number.NaN;
+    let lastC0 = Number.NaN, lastC1 = Number.NaN, lastC2 = Number.NaN, lastC3 = Number.NaN;
+    let lastU0 = Number.NaN, lastU1 = Number.NaN, lastU2 = Number.NaN, lastU3 = Number.NaN;
+
     const runDrawQueue = (queue: readonly DrawRequest[]): void => {
-      for (const cmd of queue) {
-        if (cmd.additive) {
-          gl.enable(gl.BLEND);
-          gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-          gl.depthMask(false);
-        } else if (cmd.color[3] < 0.999) {
-          gl.enable(gl.BLEND);
-          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-          gl.depthMask(false);
-        } else {
-          gl.disable(gl.BLEND);
-          gl.depthMask(true);
+      for (let i = 0; i < queue.length; i++) {
+        const cmd = queue[i]!;
+        const blendMode = cmd.additive ? 2 : cmd.color[3] < 0.999 ? 1 : 0;
+        const depthMaskVal = blendMode === 0 ? 1 : 0;
+
+        if (blendMode !== lastBlendMode) {
+          lastBlendMode = blendMode;
+          if (blendMode === 2) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+          } else if (blendMode === 1) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          } else {
+            gl.disable(gl.BLEND);
+          }
+        }
+        if (depthMaskVal !== lastDepthMask) {
+          lastDepthMask = depthMaskVal;
+          gl.depthMask(depthMaskVal === 1);
         }
 
         if (cmd.mesh.vao !== lastVao) {
@@ -2065,20 +2304,54 @@ export class Mahjong3DScene {
         }
 
         gl.uniformMatrix4fv(this.uModel, false, cmd.model);
-        gl.uniform4fv(this.uColor, cmd.color);
-        gl.uniform4fv(this.uUvRect, cmd.uvRect);
-        gl.uniform1f(this.uUseAtlas, cmd.useAtlas);
-        gl.uniform1f(this.uUseConsole, cmd.useConsole);
-        gl.uniform1f(this.uBackTone, cmd.backTone);
-        gl.uniform1f(this.uHighlight, cmd.highlight);
-        gl.uniform1f(this.uEmissive, cmd.emissive);
-        gl.uniform1f(this.uDoraGlow, cmd.doraGlow);
+
+        const c = cmd.color;
+        if (c[0] !== lastC0 || c[1] !== lastC1 || c[2] !== lastC2 || c[3] !== lastC3) {
+          lastC0 = c[0]; lastC1 = c[1]; lastC2 = c[2]; lastC3 = c[3];
+          gl.uniform4fv(this.uColor, c);
+        }
+
+        const u = cmd.uvRect;
+        if (u[0] !== lastU0 || u[1] !== lastU1 || u[2] !== lastU2 || u[3] !== lastU3) {
+          lastU0 = u[0]; lastU1 = u[1]; lastU2 = u[2]; lastU3 = u[3];
+          gl.uniform4fv(this.uUvRect, u);
+        }
+
+        if (cmd.useAtlas !== lastUseAtlas) {
+          lastUseAtlas = cmd.useAtlas;
+          gl.uniform1f(this.uUseAtlas, cmd.useAtlas);
+        }
+        if (cmd.useConsole !== lastUseConsole) {
+          lastUseConsole = cmd.useConsole;
+          gl.uniform1f(this.uUseConsole, cmd.useConsole);
+        }
+        if (cmd.backTone !== lastBackTone) {
+          lastBackTone = cmd.backTone;
+          gl.uniform1f(this.uBackTone, cmd.backTone);
+        }
+        if (cmd.highlight !== lastHighlight) {
+          lastHighlight = cmd.highlight;
+          gl.uniform1f(this.uHighlight, cmd.highlight);
+        }
+        if (cmd.emissive !== lastEmissive) {
+          lastEmissive = cmd.emissive;
+          gl.uniform1f(this.uEmissive, cmd.emissive);
+        }
+        if (cmd.doraGlow !== lastDoraGlow) {
+          lastDoraGlow = cmd.doraGlow;
+          gl.uniform1f(this.uDoraGlow, cmd.doraGlow);
+        }
 
         gl.drawElements(gl.TRIANGLES, cmd.mesh.indexCount, gl.UNSIGNED_SHORT, 0);
       }
     };
 
-    runDrawQueue(this.animQueue);
+    // 不透明台・枠・マーカー → 不透明麻雀牌（VAO1回のみ）→ 半透明影（VAO1回のみ）→ 加算オーラ
+    runDrawQueue(this.boxQueue);
+    runDrawQueue(this.tileQueue);
+    if (this.shadowQueue.length > 0) {
+      runDrawQueue(this.shadowQueue);
+    }
     if (this.auraQueue.length > 0) {
       runDrawQueue(this.auraQueue);
     }
@@ -2098,34 +2371,35 @@ export class Mahjong3DScene {
     const bySide = this.getPlayersBySide(view);
 
     // 1. 青藍色フェルト＋木枠＋真鍮エッジ＋中央デジタルコンソール
-    this.animQueue.push({
-      mesh: this.feltMesh,
-      model: mat4Compose(0, 0, 0, 0, 0, 0, 14.8, 1, 14.8),
-      color: [1, 1, 1, 1],
-      uvRect: [0, 0, 1, 1],
-      useAtlas: 0,
-      useConsole: 0,
-      backTone: 0,
-      highlight: 0,
-      emissive: 0,
-      doraGlow: 0,
-    });
+    const feltCmd = this.allocCmd();
+    feltCmd.mesh = this.feltMesh;
+    feltCmd.model = this.composeMat(0, 0, 0, 0, 0, 0, 14.8, 1, 14.8);
+    feltCmd.color[0] = 1; feltCmd.color[1] = 1; feltCmd.color[2] = 1; feltCmd.color[3] = 1;
+    feltCmd.uvRect[0] = 0; feltCmd.uvRect[1] = 0; feltCmd.uvRect[2] = 1; feltCmd.uvRect[3] = 1;
+    feltCmd.useAtlas = 0;
+    feltCmd.useConsole = 0;
+    feltCmd.backTone = 0;
+    feltCmd.highlight = 0;
+    feltCmd.emissive = 0;
+    feltCmd.doraGlow = 0;
+    feltCmd.additive = false;
+    this.boxQueue.push(feltCmd);
 
     const frameCol: [number, number, number, number] = [0.22, 0.11, 0.055, 1];
     const trimCol: [number, number, number, number] = [0.68, 0.52, 0.24, 1];
-    this.drawBox(mat4Compose(0, 0.22, -7.75, 0, 0, 0, 16.2, 0.55, 0.72), frameCol);
-    this.drawBox(mat4Compose(0, 0.22, 7.75, 0, 0, 0, 16.2, 0.55, 0.72), frameCol);
-    this.drawBox(mat4Compose(-7.75, 0.22, 0, 0, 0, 0, 0.72, 0.55, 14.8), frameCol);
-    this.drawBox(mat4Compose(7.75, 0.22, 0, 0, 0, 0, 0.72, 0.55, 14.8), frameCol);
+    this.drawBox(this.composeMat(0, 0.22, -7.75, 0, 0, 0, 16.2, 0.55, 0.72), frameCol);
+    this.drawBox(this.composeMat(0, 0.22, 7.75, 0, 0, 0, 16.2, 0.55, 0.72), frameCol);
+    this.drawBox(this.composeMat(-7.75, 0.22, 0, 0, 0, 0, 0.72, 0.55, 14.8), frameCol);
+    this.drawBox(this.composeMat(7.75, 0.22, 0, 0, 0, 0, 0.72, 0.55, 14.8), frameCol);
 
-    this.drawBox(mat4Compose(0, 0.05, -7.36, 0, 0, 0, 14.76, 0.1, 0.05), trimCol);
-    this.drawBox(mat4Compose(0, 0.05, 7.36, 0, 0, 0, 14.76, 0.1, 0.05), trimCol);
-    this.drawBox(mat4Compose(-7.36, 0.05, 0, 0, 0, 0, 0.05, 0.1, 14.76), trimCol);
-    this.drawBox(mat4Compose(7.36, 0.05, 0, 0, 0, 0, 0.05, 0.1, 14.76), trimCol);
+    this.drawBox(this.composeMat(0, 0.05, -7.36, 0, 0, 0, 14.76, 0.1, 0.05), trimCol);
+    this.drawBox(this.composeMat(0, 0.05, 7.36, 0, 0, 0, 14.76, 0.1, 0.05), trimCol);
+    this.drawBox(this.composeMat(-7.36, 0.05, 0, 0, 0, 0, 0.05, 0.1, 14.76), trimCol);
+    this.drawBox(this.composeMat(7.36, 0.05, 0, 0, 0, 0, 0.05, 0.1, 14.76), trimCol);
 
     // 中央コンソール
-    this.drawBox(mat4Compose(0, 0.03, 0, 0, 0, 0, 2.8, 0.08, 2.8), [0.16, 0.2, 0.28, 1]);
-    this.drawBox(mat4Compose(0, 0.05, 0, 0, 0, 0, 2.66, 0.09, 2.66), [1, 1, 1, 1], {
+    this.drawBox(this.composeMat(0, 0.03, 0, 0, 0, 0, 2.8, 0.08, 2.8), [0.16, 0.2, 0.28, 1]);
+    this.drawBox(this.composeMat(0, 0.05, 0, 0, 0, 0, 2.66, 0.09, 2.66), [1, 1, 1, 1], {
       useConsole: true,
     });
 
@@ -2140,11 +2414,11 @@ export class Mahjong3DScene {
       const p = bySide.get(sp.side);
       if (!p?.isRiichi) continue;
       this.drawBox(
-        mat4Compose(sp.x, 0.06, sp.z, 0, sp.ry, 0, 0.92, 0.06, 0.11),
+        this.composeMat(sp.x, 0.06, sp.z, 0, sp.ry, 0, 0.92, 0.06, 0.11),
         [0.97, 0.96, 0.92, 1],
       );
       this.drawBox(
-        mat4Compose(sp.x, 0.085, sp.z, 0, sp.ry, 0, 0.1, 0.03, 0.08),
+        this.composeMat(sp.x, 0.085, sp.z, 0, sp.ry, 0, 0.1, 0.03, 0.08),
         [0.86, 0.16, 0.14, 1],
         { emissive: 0.2 },
       );
@@ -2204,6 +2478,29 @@ export class Mahjong3DScene {
     }
   }
 
+  private pushAdditiveAura(
+    model: Float32Array,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    doraGlow: number,
+  ): void {
+    const cmd = this.allocCmd();
+    cmd.mesh = this.shadowMesh;
+    cmd.model = model;
+    cmd.color[0] = r; cmd.color[1] = g; cmd.color[2] = b; cmd.color[3] = a;
+    cmd.uvRect[0] = 0; cmd.uvRect[1] = 0; cmd.uvRect[2] = 1; cmd.uvRect[3] = 1;
+    cmd.useAtlas = 0;
+    cmd.useConsole = 0;
+    cmd.backTone = 0;
+    cmd.highlight = 0;
+    cmd.emissive = 0;
+    cmd.doraGlow = doraGlow;
+    cmd.additive = true;
+    this.auraQueue.push(cmd);
+  }
+
   private populateRonEffects(
     ronEffect: Table3DRonEffect,
     ronAge: number,
@@ -2220,19 +2517,14 @@ export class Mahjong3DScene {
       const burstProg = Math.min(1, ronAge / 0.9);
       const burstAlpha = 1 - Math.pow(Math.min(1, ronAge / 1.55), 1.6);
       // 放銃位置の紅金ショックウェーブ
-      this.auraQueue.push({
-        mesh: this.shadowMesh,
-        model: mat4Compose(srcPos[0], 0.04, srcPos[2], 0, 0, 0, 3.2, 1, 3.2),
-        color: [burstProg, 0.2, 0.1, burstAlpha],
-        uvRect: [0, 0, 1, 1],
-        useAtlas: 0,
-        useConsole: 0,
-        backTone: 0,
-        highlight: 0,
-        emissive: 0,
-        doraGlow: 4.0,
-        additive: true,
-      });
+      this.pushAdditiveAura(
+        this.composeMat(srcPos[0], 0.04, srcPos[2], 0, 0, 0, 3.2, 1, 3.2),
+        burstProg,
+        0.2,
+        0.1,
+        burstAlpha,
+        4.0,
+      );
     }
 
     for (const winSide of ronEffect.winnerSides) {
@@ -2248,9 +2540,8 @@ export class Mahjong3DScene {
         const beamProg = Math.min(1.4, ronAge / 0.26);
         const beamAlpha = 1 - Math.pow(Math.min(1, ronAge / 1.1), 1.4);
 
-        this.auraQueue.push({
-          mesh: this.shadowMesh,
-          model: mat4Compose(
+        this.pushAdditiveAura(
+          this.composeMat(
             (srcPos[0] + dstX) * 0.5,
             0.34,
             (srcPos[2] + dstZ) * 0.5,
@@ -2261,34 +2552,25 @@ export class Mahjong3DScene {
             1,
             len,
           ),
-          color: [beamProg, 0.5, 0.2, beamAlpha],
-          uvRect: [0, 0, 1, 1],
-          useAtlas: 0,
-          useConsole: 0,
-          backTone: 0,
-          highlight: 0,
-          emissive: 0,
-          doraGlow: 5.0,
-          additive: true,
-        });
+          beamProg,
+          0.5,
+          0.2,
+          beamAlpha,
+          5.0,
+        );
 
         const impactAge = Math.max(0, ronAge - 0.16);
         if (impactAge > 0 && impactAge < 1.3) {
           const impProg = Math.min(1, impactAge / 0.72);
           const impAlpha = (1 - impactAge / 1.3) * 0.92;
-          this.auraQueue.push({
-            mesh: this.shadowMesh,
-            model: mat4Compose(dstX, 0.04, dstZ, 0, 0, 0, 4.2, 1, 4.2),
-            color: [impProg, 0.8, 0.2, impAlpha],
-            uvRect: [0, 0, 1, 1],
-            useAtlas: 0,
-            useConsole: 0,
-            backTone: 0,
-            highlight: 0,
-            emissive: 0,
-            doraGlow: 4.0,
-            additive: true,
-          });
+          this.pushAdditiveAura(
+            this.composeMat(dstX, 0.04, dstZ, 0, 0, 0, 4.2, 1, 4.2),
+            impProg,
+            0.8,
+            0.2,
+            impAlpha,
+            4.0,
+          );
         }
       }
     }
@@ -2372,7 +2654,7 @@ export class Mahjong3DScene {
           const rotX = Math.PI;
           const yBot = hLayer;
           this.drawTileWithShadow(
-            mat4Compose(wx, yBot, wz, rotX, cfg.ry, 0, ws, ws, ws),
+            this.composeMat(wx, yBot, wz, rotX, cfg.ry, 0, ws, ws, ws),
             wx,
             wz,
             cfg.ry,
@@ -2403,7 +2685,7 @@ export class Mahjong3DScene {
 
           // rotX 回転しても下段へめり込まないよう、下端基準の Y 補間を行う
           const ty = baseSupportY + hLayer * 0.5 * (1 - Math.cos(flipAngle)) + liftY;
-          const m = mat4Compose(
+          const m = this.composeMat(
             wx,
             ty,
             wz,
@@ -2419,7 +2701,7 @@ export class Mahjong3DScene {
             const doraGlow = this.getTileDoraGlow(revealedTile);
             if (doraGlow > 0) {
               this.pushDoraAura(
-                mat4Compose(
+                this.composeMat(
                   wx,
                   ty + 0.006,
                   wz,
@@ -2536,7 +2818,7 @@ export class Mahjong3DScene {
           : [1, 1, 1, 1];
 
       this.drawTileWithShadow(
-        mat4Compose(wx, wy, wz, throwArcRot, tileRy, 0, sc, sc, sc),
+        this.composeMat(wx, wy, wz, throwArcRot, tileRy, 0, sc, sc, sc),
         wx,
         wz,
         tileRy,
@@ -2551,49 +2833,47 @@ export class Mahjong3DScene {
 
       if (isRonTargetTile) {
         const pulseProg = ronAge >= 0 ? (ronAge * 0.95) % 1 : (this.elapsed * 0.8) % 1;
-        this.auraQueue.push({
-          mesh: this.shadowMesh,
-          model: mat4Compose(wx, 0.032, wz, 0, tileRy, 0, w * 2.5, 1, h * 2.5),
-          color: [pulseProg, 0.24, 0.12, 0.92],
-          uvRect: [0, 0, 1, 1],
-          useAtlas: 0,
-          useConsole: 0,
-          backTone: 0,
-          highlight: 0,
-          emissive: 0,
-          doraGlow: 4.0,
-          additive: true,
-        });
+        this.pushAdditiveAura(
+          this.composeMat(wx, 0.032, wz, 0, tileRy, 0, w * 2.5, 1, h * 2.5),
+          pulseProg,
+          0.24,
+          0.12,
+          0.92,
+          4.0,
+        );
       }
 
       if ((isLatest || isCallTargetTile) && wy < 0.08) {
         const bob = Math.sin(this.elapsed * (isCallTargetTile ? 6.5 : 4.2)) * 0.07;
-        this.animQueue.push({
-          mesh: this.markerMesh,
-          model: mat4Compose(
-            wx,
-            (isCallTargetTile ? 0.82 : 0.72) + bob,
-            wz,
-            0,
-            this.elapsed * (isCallTargetTile ? 3.8 : 2.4),
-            0,
-            isCallTargetTile ? 0.68 : 0.56,
-            isCallTargetTile ? 0.68 : 0.56,
-            isCallTargetTile ? 0.68 : 0.56,
-          ),
-          color: isRonTargetTile
-            ? [1.0, 0.28, 0.16, 0.98]
-            : isCallTargetTile
-              ? [1.0, 0.84, 0.28, 0.98]
-              : [0.35, 0.76, 1.0, 0.96],
-          uvRect: [0, 0, 1, 1],
-          useAtlas: 0,
-          useConsole: 0,
-          backTone: 0,
-          highlight: 0,
-          emissive: isRonTargetTile || isCallTargetTile ? 0.95 : 0.78,
-          doraGlow: 0,
-        });
+        const markerCmd = this.allocCmd();
+        markerCmd.mesh = this.markerMesh;
+        markerCmd.model = this.composeMat(
+          wx,
+          (isCallTargetTile ? 0.82 : 0.72) + bob,
+          wz,
+          0,
+          this.elapsed * (isCallTargetTile ? 3.8 : 2.4),
+          0,
+          isCallTargetTile ? 0.68 : 0.56,
+          isCallTargetTile ? 0.68 : 0.56,
+          isCallTargetTile ? 0.68 : 0.56,
+        );
+        if (isRonTargetTile) {
+          markerCmd.color[0] = 1.0; markerCmd.color[1] = 0.28; markerCmd.color[2] = 0.16; markerCmd.color[3] = 0.98;
+        } else if (isCallTargetTile) {
+          markerCmd.color[0] = 1.0; markerCmd.color[1] = 0.84; markerCmd.color[2] = 0.28; markerCmd.color[3] = 0.98;
+        } else {
+          markerCmd.color[0] = 0.35; markerCmd.color[1] = 0.76; markerCmd.color[2] = 1.0; markerCmd.color[3] = 0.96;
+        }
+        markerCmd.uvRect[0] = 0; markerCmd.uvRect[1] = 0; markerCmd.uvRect[2] = 1; markerCmd.uvRect[3] = 1;
+        markerCmd.useAtlas = 0;
+        markerCmd.useConsole = 0;
+        markerCmd.backTone = 0;
+        markerCmd.highlight = 0;
+        markerCmd.emissive = isRonTargetTile || isCallTargetTile ? 0.95 : 0.78;
+        markerCmd.doraGlow = 0;
+        markerCmd.additive = false;
+        this.boxQueue.push(markerCmd);
       }
     });
   }
@@ -2672,7 +2952,7 @@ export class Mahjong3DScene {
         const tileRy = ry + (isSideways ? Math.PI / 2 : 0);
 
         this.drawTileWithShadow(
-          mat4Compose(
+          this.composeMat(
             wx,
             isFaceDown ? TILE_D * sc : 0,
             wz,
@@ -2697,7 +2977,7 @@ export class Mahjong3DScene {
         if (meld.type === 'kakan' && isSideways && meld.addedTile) {
           const [ax, az] = rotatePointXZ(cx, cz - w - 0.015, ry);
           this.drawTileWithShadow(
-            mat4Compose(ax, 0, az, 0, tileRy, 0, sc, sc, sc),
+            this.composeMat(ax, 0, az, 0, tileRy, 0, sc, sc, sc),
             ax,
             az,
             tileRy,
@@ -2733,12 +3013,12 @@ export class Mahjong3DScene {
 
       // 抜北専用の青系トレイ台座（位置を一目で識別できるようにする）
       this.drawBox(
-        mat4Compose(twx, 0.02, twz, 0, ry, 0, trayW + 0.08, 0.035, trayD + 0.08),
+        this.composeMat(twx, 0.02, twz, 0, ry, 0, trayW + 0.08, 0.035, trayD + 0.08),
         [0.28, 0.62, 0.92, 1],
         { emissive: 0.28 },
       );
       this.drawBox(
-        mat4Compose(twx, 0.032, twz, 0, ry, 0, trayW, 0.04, trayD),
+        this.composeMat(twx, 0.032, twz, 0, ry, 0, trayW, 0.04, trayD),
         [0.08, 0.2, 0.36, 1],
       );
 
@@ -2749,7 +3029,7 @@ export class Mahjong3DScene {
         const kz = firstRowZ + row * (kH + rowGap);
         const [wx, wz] = rotatePointXZ(kx, kz, ry);
         this.drawTileWithShadow(
-          mat4Compose(wx, 0.05, wz, 0, ry, 0, kSc, kSc, kSc),
+          this.composeMat(wx, 0.05, wz, 0, ry, 0, kSc, kSc, kSc),
           wx,
           wz,
           ry,
@@ -2797,7 +3077,7 @@ export class Mahjong3DScene {
       // 表面(+Y)を相手側(外向き)へ、黄金背面(-Y)を卓中央・カメラ側へ向ける
       const rotX = deg(94);
       this.drawTile(
-        mat4Compose(wx, (TILE_H * sc) * 0.5 + 0.025 * sc, wz, rotX, ry, 0, sc, sc, sc),
+        this.composeMat(wx, (TILE_H * sc) * 0.5 + 0.025 * sc, wz, rotX, ry, 0, sc, sc, sc),
         [0, 0, 0.001, 0.001],
       );
     }
@@ -2805,7 +3085,7 @@ export class Mahjong3DScene {
       const lx = startX + (handCount + 0.35) * step;
       const [wx, wz] = rotatePointXZ(lx, standDist, ry);
       this.drawTile(
-        mat4Compose(
+        this.composeMat(
           wx,
           (TILE_H * sc) * 0.5 + 0.025 * sc + drawYOffset,
           wz,
@@ -2837,14 +3117,14 @@ export class Mahjong3DScene {
     for (let i = 0; i < handCount; i++) {
       const lx = startX + i * step;
       this.drawTile(
-        mat4Compose(lx, (TILE_H * sc) * 0.5 + 0.02 * sc, 5.5, -deg(92), 0, 0, sc, sc, sc),
+        this.composeMat(lx, (TILE_H * sc) * 0.5 + 0.02 * sc, 5.5, -deg(92), 0, 0, sc, sc, sc),
         [0, 0, 0.001, 0.001],
       );
     }
     if (player.hasDrawnTile) {
       const lx = startX + (handCount + 0.35) * step;
       this.drawTile(
-        mat4Compose(
+        this.composeMat(
           lx,
           (TILE_H * sc) * 0.5 + 0.02 * sc + drawYOffset,
           5.5,
@@ -2886,7 +3166,7 @@ export class Mahjong3DScene {
       const isWinTile =
         isRonWinner && ronEffect!.winningTileIds.includes(tile.id);
       this.drawTileWithShadow(
-        mat4Compose(wx, 0, wz, 0, ry, 0, sc, sc, sc),
+        this.composeMat(wx, 0, wz, 0, ry, 0, sc, sc, sc),
         wx,
         wz,
         ry,
@@ -2980,16 +3260,25 @@ export class Mahjong3DScene {
       const isHovered = clickable && this.hoveredTileId === tile.id;
       const isCallPreview = this.callPreviewTileIds.has(tile.id);
 
+      const targetSel = isSelected ? 1 : 0;
       const prevSel = this.selectProgress.get(tile.id) ?? 0;
-      const nextSel = prevSel + ((isSelected ? 1 : 0) - prevSel) * lerpRate;
+      let nextSel = prevSel + (targetSel - prevSel) * lerpRate;
+      if (Math.abs(targetSel - nextSel) < 0.002) nextSel = targetSel;
+      else this.hasActiveLerp = true;
       this.selectProgress.set(tile.id, nextSel);
 
+      const targetHov = isHovered ? 1 : 0;
       const prevHov = this.hoverProgress.get(tile.id) ?? 0;
-      const nextHov = prevHov + ((isHovered ? 1 : 0) - prevHov) * lerpRate;
+      let nextHov = prevHov + (targetHov - prevHov) * lerpRate;
+      if (Math.abs(targetHov - nextHov) < 0.002) nextHov = targetHov;
+      else this.hasActiveLerp = true;
       this.hoverProgress.set(tile.id, nextHov);
 
+      const targetCall = isCallPreview ? 1 : 0;
       const prevCall = this.callPreviewProgress.get(tile.id) ?? 0;
-      const nextCall = prevCall + ((isCallPreview ? 1 : 0) - prevCall) * lerpRate;
+      let nextCall = prevCall + (targetCall - prevCall) * lerpRate;
+      if (Math.abs(targetCall - nextCall) < 0.002) nextCall = targetCall;
+      else this.hasActiveLerp = true;
       this.callPreviewProgress.set(tile.id, nextCall);
 
       const lift =
@@ -3031,7 +3320,7 @@ export class Mahjong3DScene {
       if (doraGlow > 0) {
         const auraNormalDist = TILE_D * sc * 0.24;
         this.pushDoraAura(
-          mat4Compose(
+          this.composeMat(
             x,
             ty + auraNormalDist * cosP,
             tz + auraNormalDist * sinP,
@@ -3047,7 +3336,7 @@ export class Mahjong3DScene {
       }
 
       this.drawTile(
-        mat4Compose(x, ty, tz, pitch, 0, 0, sc, sc, sc),
+        this.composeMat(x, ty, tz, pitch, 0, 0, sc, sc, sc),
         this.getTileUv(tile.kind, tile.isRed),
         {
           tint,

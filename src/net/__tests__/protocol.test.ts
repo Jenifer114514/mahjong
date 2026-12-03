@@ -464,5 +464,8 @@ describe('net/protocol', () => {
       kind: 'CHANGE_HISTORY',
       payload: [{ ...validEntry, kind: 'cheat_stop' }],
     });
+
+    expect(parseClientMessage({ kind: 'PING' })).toEqual({ kind: 'PING' });
+    expect(parseHostMessage({ kind: 'PONG' })).toEqual({ kind: 'PONG' });
   });
 });

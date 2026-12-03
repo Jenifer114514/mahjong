@@ -282,6 +282,10 @@ export function parseClientMessage(raw: unknown): ClientMessage | null {
     return hasField ? out : null;
   }
 
+  if (raw.kind === 'PING') {
+    return { kind: 'PING' };
+  }
+
   if (raw.kind === 'REQUEST_CHANGE_HISTORY') {
     if (raw.watch !== undefined && typeof raw.watch !== 'boolean') {
       return null;
@@ -690,6 +694,10 @@ export function parseHostMessage(raw: unknown): HostMessage | null {
       kind: 'CHANGE_HISTORY',
       payload: entries,
     };
+  }
+
+  if (raw.kind === 'PONG') {
+    return { kind: 'PONG' };
   }
 
   if (raw.kind === 'ERROR') {

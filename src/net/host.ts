@@ -1348,6 +1348,20 @@ export class HostSession {
         }
       }
 
+      const hasOpenClient = Array.from(this.participantConns.values()).some(
+        (c) => c.open,
+      );
+      const isTransientSignalingError =
+        opened &&
+        (err.type === 'network' ||
+          err.type === 'socket-error' ||
+          err.type === 'socket-closed' ||
+          err.type === 'server-error' ||
+          err.type === 'disconnected');
+      if (isTransientSignalingError && hasOpenClient) {
+        return;
+      }
+
       this.callbacks.onStatusChange(
         'error',
         `接続エラー (${err.type}): ${err.message}`,
@@ -1356,26 +1370,45 @@ export class HostSession {
 
     peer.on('disconnected', () => {
       if (this.destroyed || peer.destroyed) return;
-      if (
-        typeof peer.reconnect === 'function' &&
-        this.reconnectPeerAttempts < 5
-      ) {
-        this.reconnectPeerAttempts++;
-        const delay = Math.min(4000, 600 * this.reconnectPeerAttempts);
-        this.callbacks.onStatusChange(
-          'initializing',
-          'シグナリングサーバーへ再接続中...',
+      if (typeof peer.reconnect === 'function') {
+        const hasOpenClient = Array.from(this.participantConns.values()).some(
+          (c) => c.open,
         );
-        this.reconnectPeerTimerId = setTimeout(() => {
-          this.reconnectPeerTimerId = null;
-          if (this.destroyed || peer.destroyed) return;
-          try {
-            peer.reconnect();
-          } catch {
-            // Peer error listener handles fatal failures
+        if (this.reconnectPeerAttempts < 12 || hasOpenClient) {
+          this.reconnectPeerAttempts = Math.min(this.reconnectPeerAttempts + 1, 12);
+          const delay = Math.min(8000, 600 * this.reconnectPeerAttempts);
+          if (!hasOpenClient) {
+            this.callbacks.onStatusChange(
+              'initializing',
+              'シグナリングサーバーへ再接続中...',
+            );
           }
-        }, delay);
-        return;
+          if (this.reconnectPeerTimerId !== null) {
+            clearTimeout(this.reconnectPeerTimerId);
+          }
+          this.reconnectPeerTimerId = setTimeout(() => {
+            this.reconnectPeerTimerId = null;
+            if (this.destroyed || peer.destroyed) return;
+            try {
+              peer.reconnect();
+            } catch {
+              // Peer error listener handles fatal failures
+            }
+            // PeerJS は再接続成功しても open を再発火しないことがあるため、復帰を確認したらカウンタと状態を戻す
+            this.reconnectPeerTimerId = setTimeout(() => {
+              this.reconnectPeerTimerId = null;
+              if (this.destroyed || peer.destroyed || this.peer !== peer) return;
+              if (!peer.disconnected) {
+                this.reconnectPeerAttempts = 0;
+                this.callbacks.onStatusChange(
+                  'ready',
+                  this.hostEpoch > 0 ? 'ホストを引き継ぎました' : '参加者待機中',
+                );
+              }
+            }, 1500);
+          }, delay);
+          return;
+        }
       }
       this.callbacks.onStatusChange(
         'error',
@@ -1599,6 +1632,11 @@ export class HostSession {
           message: '不正な形式のメッセージです。',
         },
       });
+      return;
+    }
+
+    if (message.kind === 'PING') {
+      this.sendToConn(conn, { kind: 'PONG' });
       return;
     }
 
@@ -2699,23 +2737,29 @@ export class HostSession {
       if (!latestPlayer || latestPlayer.connected) return;
 
       const forbidden = new Set(this.state.round.kuikaeForbiddenKinds);
-      const candidates = [
+      const ordered = [
         ...(latestPlayer.drawnTile ? [latestPlayer.drawnTile] : []),
         ...latestPlayer.hand,
       ];
-      const discardTile =
-        candidates.find((t) => !forbidden.has(t.kind)) ?? candidates[0];
-      if (!discardTile) return;
+      const preferred = ordered.filter((t) => !forbidden.has(t.kind));
+      const fallback = ordered.filter((t) => forbidden.has(t.kind));
+      const tryList = [...preferred, ...fallback];
 
-      const res = applyAction(this.state, {
-        type: 'DISCARD_TILE',
-        playerId: targetPlayerId,
-        tileId: discardTile.id,
-        now: Date.now(),
-      });
-      if (!res.error) {
-        this.commitState(res.state, { fromDiscard: true });
+      for (const candidateTile of tryList) {
+        const res = applyAction(this.state, {
+          type: 'DISCARD_TILE',
+          playerId: targetPlayerId,
+          tileId: candidateTile.id,
+          now: Date.now(),
+        });
+        if (!res.error) {
+          this.commitState(res.state, { fromDiscard: true });
+          return;
+        }
       }
+
+      // 全候補で失敗した場合でも進行停止を防ぐためタイマーを再スケジュールする
+      this.syncDisconnectTurnTimer();
     }, delayMs);
   }
 

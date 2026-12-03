@@ -74,9 +74,11 @@ export interface ClientSessionOptions {
   migrateDelayMs?: number;
   reconnectMaxAttempts?: number;
   turnConfigured?: boolean;
+  heartbeatIntervalMs?: number;
 }
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 12000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20000;
 
 export class ClientSession {
   private peer: Peer | null = null;
@@ -91,6 +93,7 @@ export class ClientSession {
   private readonly migrateDelayMs: number;
   private readonly reconnectMaxAttempts: number;
   private readonly turnConfigured: boolean;
+  private readonly heartbeatIntervalMs: number;
 
   private hostEpoch: number;
   private currentHostPeerId: string;
@@ -107,6 +110,10 @@ export class ClientSession {
   private recoveryAttempts = 0;
   private timeoutId: ReturnType<typeof setTimeout> | null = null;
   private retryTimerId: ReturnType<typeof setTimeout> | null = null;
+  private peerReconnectTimerId: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimerId: ReturnType<typeof setTimeout> | null = null;
+  private lastServerActivityAt = 0;
+  private serverSupportsPong = false;
   private peerReconnectAttempts = 0;
 
   constructor(
@@ -129,6 +136,8 @@ export class ClientSession {
     this.migrateDelayMs = options.migrateDelayMs ?? 600;
     this.reconnectMaxAttempts = options.reconnectMaxAttempts ?? 8;
     this.turnConfigured = options.turnConfigured ?? hasTurnConfig();
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   }
 
   connect(): void {
@@ -159,20 +168,32 @@ export class ClientSession {
 
     peer.on('disconnected', () => {
       if (this.destroyed || peer.destroyed) return;
+      const hasLiveDataChannel = this.hasJoined && Boolean(this.conn?.open);
       if (
         typeof peer.reconnect === 'function' &&
-        this.peerReconnectAttempts < 4
+        (this.peerReconnectAttempts < 12 || hasLiveDataChannel)
       ) {
-        this.peerReconnectAttempts++;
-        setTimeout(() => {
-          if (!this.destroyed && !peer.destroyed) {
-            try {
-              peer.reconnect();
-            } catch {
-              // handled by error event
-            }
+        this.peerReconnectAttempts = Math.min(this.peerReconnectAttempts + 1, 12);
+        const delay = Math.min(8000, 500 * this.peerReconnectAttempts);
+        if (this.peerReconnectTimerId !== null) {
+          clearTimeout(this.peerReconnectTimerId);
+        }
+        this.peerReconnectTimerId = setTimeout(() => {
+          this.peerReconnectTimerId = null;
+          if (this.destroyed || peer.destroyed) return;
+          try {
+            peer.reconnect();
+          } catch {
+            // handled by error event
           }
-        }, 500 * this.peerReconnectAttempts);
+          this.peerReconnectTimerId = setTimeout(() => {
+            this.peerReconnectTimerId = null;
+            if (this.destroyed || peer.destroyed || this.peer !== peer) return;
+            if (!peer.disconnected) {
+              this.peerReconnectAttempts = 0;
+            }
+          }, 1500);
+        }, delay);
       }
     });
 
@@ -213,6 +234,11 @@ export class ClientSession {
         return;
       }
 
+      // P2P DataChannel が既に対局接続中なら、裏のシグナリング WS の一時エラーで画面をエラー状態にしない
+      if (this.hasJoined && this.conn?.open) {
+        return;
+      }
+
       this.callbacks.onStatusChange(
         'error',
         formatConnectionFailureMessage(
@@ -250,6 +276,8 @@ export class ClientSession {
   private openDataConnection(targetPeerId: string): void {
     if (this.destroyed || !this.peer || this.peer.destroyed) return;
 
+    this.clearHeartbeat();
+    this.serverSupportsPong = false;
     this.currentHostPeerId = targetPeerId;
     if (this.conn) {
       this.switchingConnection = true;
@@ -270,6 +298,7 @@ export class ClientSession {
         conn.close();
         return;
       }
+      this.lastServerActivityAt = Date.now();
       this.callbacks.onStatusChange(
         'waiting_state',
         this.isRecovering ? 'ホストへ再接続中...' : '入室リクエストを送信しました...',
@@ -292,12 +321,18 @@ export class ClientSession {
 
     conn.on('data', (raw) => {
       if (this.destroyed || this.conn !== conn) return;
+      this.lastServerActivityAt = Date.now();
       const msg = parseHostMessage(raw);
       if (!msg) {
         this.callbacks.onError({
           code: 'INVALID_MESSAGE',
           message: 'ホストから不正なメッセージを受信しました。',
         });
+        return;
+      }
+
+      if (msg.kind === 'PONG') {
+        this.serverSupportsPong = true;
         return;
       }
 
@@ -320,6 +355,7 @@ export class ClientSession {
         if (msg.payload.hostEpoch !== undefined) {
           this.hostEpoch = msg.payload.hostEpoch;
         }
+        this.scheduleNextHeartbeat();
         this.callbacks.onStatusChange(
           'connected',
           msg.payload.isSpectator ? '観戦中' : '接続済み',
@@ -461,6 +497,7 @@ export class ClientSession {
 
   private beginConnectionRecovery(): void {
     if (this.destroyed) return;
+    this.clearHeartbeat();
     this.isRecovering = true;
     this.triedSameHostRecovery = false;
     this.recoveryAttempts = 0;
@@ -673,10 +710,63 @@ export class ClientSession {
     }
   }
 
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimerId !== null) {
+      clearTimeout(this.heartbeatTimerId);
+      this.heartbeatTimerId = null;
+    }
+  }
+
+  private scheduleNextHeartbeat(): void {
+    this.clearHeartbeat();
+    if (this.destroyed || !this.hasJoined || this.isRecovering) return;
+    if (this.heartbeatIntervalMs <= 0) return;
+
+    this.heartbeatTimerId = setTimeout(() => {
+      this.heartbeatTimerId = null;
+      if (this.destroyed || !this.hasJoined || this.isRecovering) return;
+
+      const conn = this.conn;
+      if (!conn || !conn.open) {
+        this.beginConnectionRecovery();
+        return;
+      }
+
+      if (
+        this.serverSupportsPong &&
+        this.lastServerActivityAt > 0 &&
+        Date.now() - this.lastServerActivityAt > this.heartbeatIntervalMs * 2.5
+      ) {
+        this.switchingConnection = true;
+        try {
+          conn.close();
+        } catch {
+          // ignore close error
+        }
+        this.switchingConnection = false;
+        this.beginConnectionRecovery();
+        return;
+      }
+
+      try {
+        conn.send({ kind: 'PING' });
+      } catch {
+        this.beginConnectionRecovery();
+        return;
+      }
+      this.scheduleNextHeartbeat();
+    }, this.heartbeatIntervalMs);
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.clearTimeout();
+    this.clearHeartbeat();
+    if (this.peerReconnectTimerId !== null) {
+      clearTimeout(this.peerReconnectTimerId);
+      this.peerReconnectTimerId = null;
+    }
     if (this.retryTimerId !== null) {
       clearTimeout(this.retryTimerId);
       this.retryTimerId = null;

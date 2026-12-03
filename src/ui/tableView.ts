@@ -5,10 +5,8 @@ import {
 } from '../cpu/player';
 import { getActiveDoraKinds } from '../engine/dora';
 import { deriveRules } from '../engine/rules';
-import { formatRoomDisplayName } from '../net/rooms';
 import type { PublicPlayerView, RoundView, StateView } from '../types/message';
 import type {
-  AbortiveDrawReason,
   CallResponseChoice,
   DiscardEntry,
   Meld,
@@ -18,9 +16,6 @@ import type { Tile, TileKind } from '../types/tile';
 import {
   createTileBackElement,
   createTileElement,
-  formatRoundName,
-  formatTileLabel,
-  windToJa,
 } from './tileView';
 import { soundEngine } from './sound';
 import {
@@ -30,6 +25,21 @@ import {
   type Table3DRonEffect,
 } from './tableScene3d';
 import { computeSelfTenpaiGuide } from './tenpaiGuide';
+import {
+  formatAbortiveDrawForTable,
+  formatCallTileForTable,
+  formatMahjongPoints,
+  formatMeldForTable,
+  formatRankForTable,
+  formatRoomForTable,
+  formatRoundForTable,
+  formatScoreLabelForTable,
+  formatTileForTable,
+  formatWindForTable,
+  formatWindShortForTable,
+  formatYakuForTable,
+  type TableLanguage,
+} from './tableI18n';
 
 export type { Table3DCameraPreset } from './tableScene3d';
 
@@ -132,6 +142,8 @@ export interface TableUiState {
   selectedTileId?: string | null;
   roundEndStep?: RoundEndStep;
   unreadChatCount?: number;
+  hideChat?: boolean;
+  language?: 'ja' | 'en';
   perspectiveSeatIndex?: number;
   hostStatusBanner?: string | null;
   prevView?: StateView | null;
@@ -160,6 +172,7 @@ const DEFAULT_TABLE_UI_STATE: TableUiState = {
 
 const table3dScenes = new WeakMap<HTMLElement, Mahjong3DScene>();
 const table3dContainers = new Set<HTMLElement>();
+const table3dDisabledContainers = new WeakSet<HTMLElement>();
 const feltVoidClickCallbacks = new WeakMap<HTMLElement, () => void>();
 
 /** コンテナに紐づく 3D 卓カメラ視点を標準位置へリセットする */
@@ -181,46 +194,13 @@ function cleanupDetached3dScenes(activeContainer: HTMLElement): void {
 export function destroyTable3DScene(container: HTMLElement): void {
   clearRonCutinState(container);
   table3dContainers.delete(container);
+  table3dDisabledContainers.delete(container);
   const existing = table3dScenes.get(container);
   if (existing) {
     existing.destroy();
     table3dScenes.delete(container);
   }
 }
-
-const MELD_TYPE_LABELS: Record<Meld['type'], string> = {
-  pon: 'ポン',
-  chi: 'チー',
-  daiminkan: '大明槓',
-  kakan: '加槓',
-  ankan: '暗槓',
-};
-
-const ABORTIVE_DRAW_META: Record<
-  AbortiveDrawReason,
-  { title: string; description: string }
-> = {
-  kyuushu_kyuuhai: {
-    title: '九種九牌',
-    description: '第1ツモ時に么九牌が9種以上あったため途中流局となりました。',
-  },
-  suufon_renda: {
-    title: '四風連打',
-    description: '1巡目に4人全員が同じ風牌を捨てたため途中流局となりました。',
-  },
-  suucha_riichi: {
-    title: '四家立直',
-    description: '4人全員がリーチを宣言したため途中流局となりました。',
-  },
-  suukanzu: {
-    title: '四槓散了',
-    description: '2人以上で合計4回の槓が行われたため途中流局となりました。',
-  },
-  sancha_hou: {
-    title: '三家和',
-    description: '3人同時にロン宣言が発生したため途中流局となりました。',
-  },
-};
 
 interface InternalRenderSnapshot {
   viewRef: StateView;
@@ -560,11 +540,15 @@ function applyOrientationClass(element: HTMLElement): void {
 
 const KANJI_KYOKU_NUMBERS = ['', '一', '二', '三', '四'] as const;
 
-function formatRoundKanjiTitle(
+function formatRoundBannerTitle(
   roundWind: 'E' | 'S' | 'W' | 'N',
   kyokuNumber: number,
+  language: TableLanguage,
 ): string {
-  const windStr = windToJa(roundWind);
+  if (language === 'en') {
+    return formatRoundForTable(roundWind, kyokuNumber, language);
+  }
+  const windStr = formatWindForTable(roundWind, language);
   const numStr = KANJI_KYOKU_NUMBERS[kyokuNumber] ?? String(kyokuNumber);
   return `${windStr}${numStr}局`;
 }
@@ -919,6 +903,7 @@ function updateAndRenderRoundBanner(
   felt: HTMLElement,
   prevView: StateView | null,
   view: StateView,
+  language: TableLanguage,
 ): boolean {
   const existing = activeRoundBanners.get(container) ?? null;
   const existingBannerEls = Array.from(felt.children).filter((el): el is HTMLElement =>
@@ -947,11 +932,19 @@ function updateAndRenderRoundBanner(
   if (isTransitionToNewRound && existing?.key !== key) {
     if (existing?.timer) clearTimeout(existing.timer);
     const dealer = view.players.find((p) => p.seatIndex === round.dealerIndex);
-    const title = formatRoundKanjiTitle(round.roundWind, round.kyokuNumber);
+    const title = formatRoundBannerTitle(
+      round.roundWind,
+      round.kyokuNumber,
+      language,
+    );
     const parts: string[] = [];
-    if (round.honba > 0) parts.push(`${round.honba}本場`);
-    if (dealer) parts.push(`親: ${dealer.name}`);
-    const subtitle = parts.join(' ・ ');
+    if (round.honba > 0) {
+      parts.push(language === 'en' ? `Honba ${round.honba}` : `${round.honba}本場`);
+    }
+    if (dealer) {
+      parts.push(language === 'en' ? `Dealer: ${dealer.name}` : `親: ${dealer.name}`);
+    }
+    const subtitle = parts.join(language === 'en' ? ' · ' : ' ・ ');
 
     bannerState = {
       key,
@@ -1058,7 +1051,10 @@ function clearRonCutinState(container: HTMLElement): void {
   activeRonCutins.delete(container);
 }
 
-function extractRonVisualContext(view: StateView): RonVisualContext | null {
+function extractRonVisualContext(
+  view: StateView,
+  language: TableLanguage = 'ja',
+): RonVisualContext | null {
   if (view.phase !== 'round_end' || !view.round) return null;
   const round = view.round;
   const ronAgari = round.agariResults.filter((a) => a.winType === 'ron');
@@ -1097,12 +1093,19 @@ function extractRonVisualContext(view: StateView): RonVisualContext | null {
       isTripleRon: ronAgari.length >= 3,
       isYakuman,
       isHighHand,
-      scoreLabel: ronAgari.length === 1 ? first.scoreLabel : null,
+      scoreLabel:
+        ronAgari.length === 1
+          ? formatScoreLabelForTable(first.scoreLabel, language)
+          : null,
       pointsText: first.isYakuman
-        ? `${first.scoreLabel} ${totalPoints.toLocaleString()}点`
+        ? `${formatScoreLabelForTable(first.scoreLabel, language)} ${formatMahjongPoints(totalPoints, language)}`
         : ronAgari.length === 1
-          ? `${first.han}翻${first.fu}符 ${first.scoreLabel} ${totalPoints.toLocaleString()}点`
-          : `合計 ${totalPoints.toLocaleString()}点`,
+          ? language === 'en'
+            ? `${first.han} han ${first.fu} fu ${formatScoreLabelForTable(first.scoreLabel, language)} ${formatMahjongPoints(totalPoints, language)}`
+            : `${first.han}翻${first.fu}符 ${formatScoreLabelForTable(first.scoreLabel, language)} ${formatMahjongPoints(totalPoints, language)}`
+          : language === 'en'
+            ? `Total ${formatMahjongPoints(totalPoints, language)}`
+            : `合計 ${formatMahjongPoints(totalPoints, language)}`,
       doraKinds: getActiveDoraSet(view, hasUra),
     };
   }
@@ -1174,6 +1177,7 @@ export function renderGameTable(
   handlers: TableHandlers,
   uiState: TableUiState = DEFAULT_TABLE_UI_STATE,
 ): void {
+  const language = uiState.language ?? 'ja';
   const internalPrev = previousRenderSnapshots.get(container) ?? null;
   const useExternalPrev = uiState.prevView !== undefined;
   const prevView = useExternalPrev
@@ -1210,12 +1214,13 @@ export function renderGameTable(
       viewRef: view,
       viewerSeatIndex: view.viewerSeatIndex,
     });
-    renderFinishedScreen(container, view, handlers);
+    renderFinishedScreen(container, view, handlers, language);
     return;
   }
 
   // 3D WebGL2 麻雀卓の取得・再利用（DOM を切り離さずに維持してチラつき・コンテキストリークを防止）
-  const want3d = uiState.enable3dTable !== false;
+  const want3d =
+    uiState.enable3dTable !== false && !table3dDisabledContainers.has(container);
   let scene3d: Mahjong3DScene | null = null;
   if (want3d) {
     scene3d = table3dScenes.get(container) ?? null;
@@ -1307,7 +1312,7 @@ export function renderGameTable(
     view.players,
     view.initialDealerIndex,
   );
-  const ronContext = extractRonVisualContext(view);
+  const ronContext = extractRonVisualContext(view, language);
   const isEnteringRoundEnd =
     prevView !== null &&
     prevView.phase !== 'round_end' &&
@@ -1373,7 +1378,8 @@ export function renderGameTable(
         diff.newlyMeldedSides.get('top'),
         diff.newlyAddedKitaSides.has('top'),
         uiState.chatBubbles?.[topPlayer.playerId],
-      ),
+        language,
+    ),
     );
   } else {
     const emptyTop = document.createElement('div');
@@ -1391,7 +1397,8 @@ export function renderGameTable(
         diff.newlyMeldedSides.get('left'),
         diff.newlyAddedKitaSides.has('left'),
         uiState.chatBubbles?.[leftPlayer.playerId],
-      ),
+        language,
+    ),
     );
   } else {
     const emptyLeft = document.createElement('div');
@@ -1399,7 +1406,7 @@ export function renderGameTable(
     felt.appendChild(emptyLeft);
   }
 
-  felt.appendChild(renderCenterHub(perspectiveView, diff));
+  felt.appendChild(renderCenterHub(perspectiveView, diff, language));
 
   if (rightPlayer) {
     felt.appendChild(
@@ -1411,7 +1418,8 @@ export function renderGameTable(
         diff.newlyMeldedSides.get('right'),
         diff.newlyAddedKitaSides.has('right'),
         uiState.chatBubbles?.[rightPlayer.playerId],
-      ),
+        language,
+    ),
     );
   } else {
     const emptyRight = document.createElement('div');
@@ -1430,7 +1438,8 @@ export function renderGameTable(
           diff.newlyMeldedSides.get('self'),
           diff.newlyAddedKitaSides.has('self'),
           uiState.chatBubbles?.[selfPlayer.playerId],
-        ),
+          language,
+      ),
       );
     } else {
       selfSeatController = renderSelfSeat(
@@ -1451,7 +1460,7 @@ export function renderGameTable(
 
   if (isSpectator) {
     felt.appendChild(
-      renderSpectatorHud(perspectiveView, activeSeatIndex, handlers),
+      renderSpectatorHud(perspectiveView, activeSeatIndex, handlers, language),
     );
   } else {
     felt.appendChild(renderLeftActionBar(handlers, uiState));
@@ -1460,6 +1469,7 @@ export function renderGameTable(
   const doraPanel = renderDoraPanel(
     perspectiveView,
     diff.newlyRevealedDoraIndices,
+    language,
   );
   if (doraPanel) {
     felt.appendChild(doraPanel);
@@ -1478,6 +1488,7 @@ export function renderGameTable(
     felt,
     prevView,
     view,
+    language,
   );
 
   feltVoidClickCallbacks.set(felt, () => {
@@ -1505,6 +1516,16 @@ export function renderGameTable(
     scene3d.setCallbacks({
       onClickHandTile: (tileId) => selfSeatController?.tapTileById(tileId),
       onClickTableVoid: () => selfSeatController?.clearSelection(),
+      onContextLostPermanent: () => {
+        destroyTable3DScene(container);
+        table3dDisabledContainers.add(container);
+        if (container.isConnected) {
+          renderGameTable(container, view, handlers, {
+            ...uiState,
+            enable3dTable: false,
+          });
+        }
+      },
     });
   } else {
     felt.classList.remove('is-3d-table');
@@ -1712,20 +1733,44 @@ export function renderGameTable(
   }
 }
 
-function formatNextRoundDescription(view: StateView, round: RoundView): string {
+function formatNextRoundDescription(
+  view: StateView,
+  round: RoundView,
+  language: TableLanguage = 'ja',
+): string {
   const decision = round.nextRoundDecision;
-  const currentTitle = formatRoundName(round.roundWind, round.kyokuNumber);
+  const currentTitle = formatRoundForTable(
+    round.roundWind,
+    round.kyokuNumber,
+    language,
+  );
   const rules = deriveRules(view.ruleConfig);
   if (!decision) {
     if (round.isTobiEnded) {
-      return '持ち点が0点未満になったプレイヤーがいるため、トビ終了となります。';
+      return language === 'en'
+        ? 'The game ended because a player fell below 0 points.'
+        : '持ち点が0点未満になったプレイヤーがいるため、トビ終了となります。';
     }
-    return round.roundIndex + 1 >= round.totalRounds
-      ? '規定局数がすべて終了しました。'
-      : '次局へ進みます。';
+    if (round.roundIndex + 1 >= round.totalRounds) {
+      return language === 'en' ? 'All scheduled hands are complete.' : '規定局数がすべて終了しました。';
+    }
+    return language === 'en' ? 'Play advances to the next hand.' : '次局へ進みます。';
   }
 
   if (decision.outcome === 'renchan') {
+    if (language === 'en') {
+      const reason =
+        decision.reason === 'abortive_draw'
+          ? 'an abortive draw'
+          : decision.reason === 'oya_agari'
+            ? 'a dealer win'
+            : decision.reason === 'double_ron_with_oya'
+              ? 'a double ron including the dealer'
+              : decision.reason === 'oya_tenpai_draw'
+                ? 'the dealer being tenpai on a draw'
+                : 'the hand result';
+      return `The dealer continues after ${reason}: ${currentTitle}, honba ${decision.nextHonba}.`;
+    }
     switch (decision.reason) {
       case 'abortive_draw':
         return `途中流局のため親の連荘となり、${currentTitle} ${decision.nextHonba}本場へ進みます。`;
@@ -1742,11 +1787,19 @@ function formatNextRoundDescription(view: StateView, round: RoundView): string {
 
   if (decision.outcome === 'oya_nagare') {
     const nextMeta = getRoundMetadataSafe(decision.nextRoundIndex, rules);
-    const nextTitle = formatRoundName(
+    const nextTitle = formatRoundForTable(
       nextMeta.roundWind,
       nextMeta.kyokuNumber,
+      language,
       decision.nextHonba,
     );
+    if (language === 'en') {
+      return decision.reason === 'ko_agari'
+        ? `The dealer rotates after a non-dealer win. Next: ${nextTitle}.`
+        : decision.reason === 'oya_noten_draw'
+          ? `The dealer was not tenpai on the draw. Next: ${nextTitle}.`
+          : `The dealer rotates. Next: ${nextTitle}.`;
+    }
     switch (decision.reason) {
       case 'ko_agari':
         return `子の和了により親流れとなり、${nextTitle}へ進みます。`;
@@ -1758,6 +1811,18 @@ function formatNextRoundDescription(view: StateView, round: RoundView): string {
   }
 
   // decision.outcome === 'game_end'
+  if (language === 'en') {
+    switch (decision.reason) {
+      case 'tobi':
+        return 'The game ended because a player fell below 0 points.';
+      case 'ko_agari':
+        return 'The game ended after a non-dealer win on the final hand.';
+      case 'oya_noten_draw':
+        return 'The game ended after the dealer was not tenpai on the final draw.';
+      default:
+        return 'All scheduled hands are complete. The game has ended.';
+    }
+  }
   switch (decision.reason) {
     case 'tobi':
       return '持ち点が0点未満になったプレイヤーがいるため、トビ終了となります。';
@@ -1794,6 +1859,8 @@ function renderRoundEndOverlay(
   ronContext: RonVisualContext | null = null,
 ): void {
   const round = view.round!;
+  const language = uiState.language ?? 'ja';
+  const isEnglish = language === 'en';
   const hasAgariResults =
     round.agariResults.length > 0 || round.ronWinners.length > 0;
   const isRonResult = ronContext !== null;
@@ -1803,26 +1870,43 @@ function renderRoundEndOverlay(
   }${isRonResult ? ' is-ron-panel' : ''}`;
   applyOrientationClass(overlay);
 
-  const roundTitle = formatRoundName(round.roundWind, round.kyokuNumber, round.honba);
+  const roundTitle = formatRoundForTable(
+    round.roundWind,
+    round.kyokuNumber,
+    language,
+    round.honba,
+  );
   const isGameClosing = round.nextRoundDecision
     ? round.nextRoundDecision.outcome === 'game_end'
     : round.isTobiEnded || round.roundIndex + 1 >= round.totalRounds;
 
-  let headingLabel = `${roundTitle} 流局（荒牌平局）`;
+  let headingLabel = isEnglish
+    ? `${roundTitle} — Exhaustive draw`
+    : `${roundTitle} 流局（荒牌平局）`;
   if (round.agariResults.length > 0) {
     const first = round.agariResults[0]!;
     if (first.winType === 'tsumo') {
-      headingLabel = `${roundTitle} ツモ和了`;
+      headingLabel = isEnglish
+        ? `${roundTitle} — Tsumo`
+        : `${roundTitle} ツモ和了`;
     } else if (round.agariResults.length >= 2) {
-      headingLabel = `${roundTitle} ダブロン和了`;
+      headingLabel = isEnglish
+        ? `${roundTitle} — Double ron`
+        : `${roundTitle} ダブロン和了`;
     } else {
-      headingLabel = `${roundTitle} ロン和了`;
+      headingLabel = isEnglish
+        ? `${roundTitle} — Ron`
+        : `${roundTitle} ロン和了`;
     }
   } else if (round.ronWinners.length > 0) {
-    headingLabel = `${roundTitle} ロン和了`;
+    headingLabel = isEnglish
+      ? `${roundTitle} — Ron`
+      : `${roundTitle} ロン和了`;
   } else if (round.abortiveDrawReason) {
-    const meta = ABORTIVE_DRAW_META[round.abortiveDrawReason];
-    headingLabel = `${roundTitle} 途中流局（${meta.title}）`;
+    const meta = formatAbortiveDrawForTable(round.abortiveDrawReason, language);
+    headingLabel = isEnglish
+      ? `${roundTitle} — Abortive draw: ${meta.title}`
+      : `${roundTitle} 途中流局（${meta.title}）`;
   }
 
   const doraKinds = getActiveDoraSet(view, false);
@@ -1851,7 +1935,7 @@ function renderRoundEndOverlay(
     if (round.isTobiEnded) {
       const tobiTag = document.createElement('span');
       tobiTag.className = 'tobi-badge';
-      tobiTag.textContent = 'トビ終了';
+      tobiTag.textContent = isEnglish ? 'Busted out' : 'トビ終了';
       heading.appendChild(tobiTag);
     }
 
@@ -1860,8 +1944,13 @@ function renderRoundEndOverlay(
 
     const stepPill = document.createElement('span');
     stepPill.className = 'round-step-pill';
-    stepPill.textContent =
-      step === 'details'
+    stepPill.textContent = isEnglish
+      ? step === 'details'
+        ? round.agariResults.length > 0
+          ? '1 / 2 Yaku & ura-dora'
+          : '1 / 2 Result details'
+        : '2 / 2 Score changes'
+      : step === 'details'
         ? round.agariResults.length > 0
           ? '1 / 2 役・裏ドラ'
           : '1 / 2 結果詳細'
@@ -1872,8 +1961,13 @@ function renderRoundEndOverlay(
       const backBtn = document.createElement('button');
       backBtn.type = 'button';
       backBtn.className = 'btn btn-secondary round-step-back-btn';
-      backBtn.textContent =
-        round.agariResults.length > 0 ? '← 役・裏ドラ' : '← 結果詳細';
+      backBtn.textContent = isEnglish
+        ? round.agariResults.length > 0
+          ? '← Yaku & ura-dora'
+          : '← Result details'
+        : round.agariResults.length > 0
+          ? '← 役・裏ドラ'
+          : '← 結果詳細';
       backBtn.addEventListener('click', () => setStep('details'));
       headerRight.appendChild(backBtn);
     }
@@ -1914,7 +2008,9 @@ function renderRoundEndOverlay(
                     view.players.find((p) => p.playerId === a.playerId)?.name ??
                     a.playerId,
                 )
-                .join(' ・ ')
+                .join(isEnglish ? ' · ' : ' ・ ')
+            : isEnglish
+            ? `${firstWinner?.name ?? firstAgari.playerId} — ${firstAgari.winType === 'tsumo' ? 'Tsumo' : 'Ron'}`
             : `${firstWinner?.name ?? firstAgari.playerId} の${firstAgari.winType === 'tsumo' ? 'ツモ和了' : 'ロン和了'}`;
 
         const heroPoints = document.createElement('div');
@@ -1923,9 +2019,12 @@ function renderRoundEndOverlay(
           (sum, a) => sum + a.pointsAwarded + a.honbaPointsAwarded,
           0,
         );
+        const scoreLabel = formatScoreLabelForTable(firstAgari.scoreLabel, language);
         heroPoints.textContent = firstAgari.isYakuman
-          ? `${firstAgari.scoreLabel}  ${totalAwarded.toLocaleString()}点`
-          : `${firstAgari.han}翻 ${firstAgari.fu}符  ${firstAgari.scoreLabel}  ${totalAwarded.toLocaleString()}点`;
+          ? `${scoreLabel}  ${formatMahjongPoints(totalAwarded, language)}`
+          : isEnglish
+            ? `${firstAgari.han} han ${firstAgari.fu} fu  ${scoreLabel}  ${formatMahjongPoints(totalAwarded, language)}`
+            : `${firstAgari.han}翻 ${firstAgari.fu}符  ${scoreLabel}  ${formatMahjongPoints(totalAwarded, language)}`;
 
         calloutMain.append(heroTitle, heroPoints);
         calloutHero.append(calloutType, calloutMain);
@@ -1936,7 +2035,13 @@ function renderRoundEndOverlay(
         for (const agari of round.agariResults) {
           const cardDoraSet = agari.uraDoraCount > 0 ? doraAndUraKinds : doraKinds;
           cardsWrap.appendChild(
-            renderAgariWinnerCard(agari, view.players, round.dealerIndex, cardDoraSet),
+            renderAgariWinnerCard(
+              agari,
+              view.players,
+              round.dealerIndex,
+              cardDoraSet,
+              language,
+            ),
           );
         }
         overlay.appendChild(cardsWrap);
@@ -1946,7 +2051,7 @@ function renderRoundEndOverlay(
           uraBox.className = 'ura-dora-box';
           const uraLabel = document.createElement('span');
           uraLabel.className = 'hub-sub';
-          uraLabel.textContent = '裏ドラ表示牌:';
+          uraLabel.textContent = isEnglish ? 'Ura-dora indicators:' : '裏ドラ表示牌:';
           const uraRow = document.createElement('div');
           uraRow.className = 'dora-tiles-row';
           for (const indicator of round.uraDoraIndicators) {
@@ -1975,7 +2080,9 @@ function renderRoundEndOverlay(
           item.className = 'ron-winner-item';
 
           const text = document.createElement('span');
-          text.textContent = `${winnerPlayer?.name ?? winner.playerId}（${loserPlayer?.name ?? ''} からロン）`;
+          text.textContent = isEnglish
+            ? `${winnerPlayer?.name ?? winner.playerId} (ron from ${loserPlayer?.name ?? 'unknown'})`
+            : `${winnerPlayer?.name ?? winner.playerId}（${loserPlayer?.name ?? ''} からロン）`;
 
           item.append(
             text,
@@ -1988,7 +2095,7 @@ function renderRoundEndOverlay(
         }
         overlay.appendChild(winnerList);
       } else if (round.abortiveDrawReason) {
-        const meta = ABORTIVE_DRAW_META[round.abortiveDrawReason];
+        const meta = formatAbortiveDrawForTable(round.abortiveDrawReason, language);
         const abortDesc = document.createElement('div');
         abortDesc.className = 'progression-reason-note';
         abortDesc.textContent = meta.description;
@@ -2006,7 +2113,9 @@ function renderRoundEndOverlay(
           revealCard.className = 'agari-result-card';
           const who = document.createElement('div');
           who.className = 'agari-who';
-          who.textContent = `${declarer?.name ?? round.abortiveDrawPlayerId} が九種九牌を宣言（開示手牌）`;
+          who.textContent = isEnglish
+            ? `${declarer?.name ?? round.abortiveDrawPlayerId} declared Nine Terminals (revealed hand)`
+            : `${declarer?.name ?? round.abortiveDrawPlayerId} が九種九牌を宣言（開示手牌）`;
           const tilesRow = document.createElement('div');
           tilesRow.className = 'agari-tiles-row';
           for (const tile of round.revealedHands[round.abortiveDrawPlayerId]!) {
@@ -2029,8 +2138,9 @@ function renderRoundEndOverlay(
           const isTenpai = tenpaiSet.has(p.playerId);
           const isOya = p.seatIndex === round.dealerIndex;
           const delta = round.roundScoreDeltas[p.playerId] ?? 0;
-          const deltaStr =
-            delta > 0
+          const deltaStr = isEnglish
+            ? `${delta > 0 ? '+' : ''}${delta.toLocaleString()} pts`
+            : delta > 0
               ? `+${delta.toLocaleString()}点`
               : delta < 0
                 ? `${delta.toLocaleString()}点`
@@ -2044,7 +2154,9 @@ function renderRoundEndOverlay(
 
           const who = document.createElement('div');
           who.className = 'agari-who';
-          who.textContent = `${p.name}（${isOya ? '親' : '子'}）`;
+          who.textContent = isEnglish
+            ? `${p.name} (${isOya ? 'Dealer' : 'Non-dealer'})`
+            : `${p.name}（${isOya ? '親' : '子'}）`;
 
           const statusGroup = document.createElement('div');
           statusGroup.style.display = 'flex';
@@ -2053,7 +2165,13 @@ function renderRoundEndOverlay(
 
           const badge = document.createElement('span');
           badge.className = isTenpai ? 'tenpai-badge' : 'noten-badge';
-          badge.textContent = isTenpai ? 'テンパイ' : 'ノーテン';
+          badge.textContent = isEnglish
+            ? isTenpai
+              ? 'Tenpai'
+              : 'Noten'
+            : isTenpai
+              ? 'テンパイ'
+              : 'ノーテン';
 
           const deltaSpan = document.createElement('span');
           deltaSpan.className =
@@ -2082,19 +2200,20 @@ function renderRoundEndOverlay(
                   ankanHidden: true,
                   small: true,
                   doraKinds,
+                  language,
                 }),
               );
             }
             if (p.kitaTiles.length > 0) {
               tilesRow.appendChild(
-                renderKitaGroup(p.kitaTiles, true, false, 'self', doraKinds),
+                renderKitaGroup(p.kitaTiles, true, false, 'self', doraKinds, language),
               );
             }
             card.appendChild(tilesRow);
           } else {
             const hiddenNote = document.createElement('div');
             hiddenNote.className = 'hub-sub';
-            hiddenNote.textContent = '手牌非公開';
+            hiddenNote.textContent = isEnglish ? 'Hand hidden' : '手牌非公開';
             card.appendChild(hiddenNote);
           }
 
@@ -2106,7 +2225,7 @@ function renderRoundEndOverlay(
       const toScoresBtn = document.createElement('button');
       toScoresBtn.type = 'button';
       toScoresBtn.className = 'btn btn-primary round-result-next-btn';
-      toScoresBtn.textContent = '次へ';
+      toScoresBtn.textContent = isEnglish ? 'Next' : '次へ';
       toScoresBtn.addEventListener('click', () => setStep('scores'));
       overlay.appendChild(toScoresBtn);
       return;
@@ -2123,23 +2242,29 @@ function renderRoundEndOverlay(
         );
         const kyotakuNote = document.createElement('div');
         kyotakuNote.className = 'kyotaku-award-note';
-        kyotakuNote.textContent = `供託リーチ棒受取: ${kWinner?.name ?? round.kyotakuWinnerPlayerId} (+${round.kyotakuPointsAwarded.toLocaleString()}点)`;
+        kyotakuNote.textContent = isEnglish
+          ? `Riichi sticks awarded to ${kWinner?.name ?? round.kyotakuWinnerPlayerId}: +${formatMahjongPoints(round.kyotakuPointsAwarded, language)}`
+          : `供託リーチ棒受取: ${kWinner?.name ?? round.kyotakuWinnerPlayerId} (+${round.kyotakuPointsAwarded.toLocaleString()}点)`;
         scoresWrap.appendChild(kyotakuNote);
       }
     } else if (view.kyotakuCount > 0) {
       const rules = deriveRules(view.ruleConfig);
       const kyotakuNote = document.createElement('div');
       kyotakuNote.className = 'kyotaku-award-note';
-      kyotakuNote.textContent =
-        !round.abortiveDrawReason && isGameClosing
-          ? `供託リーチ棒 ${view.kyotakuCount}本（${(view.kyotakuCount * rules.riichiStickPoints).toLocaleString()}点）は終局時の最終トップに加算されます。`
-          : `供託リーチ棒 ${view.kyotakuCount}本（${(view.kyotakuCount * rules.riichiStickPoints).toLocaleString()}点）は次局へ持ち越されます。`;
+      const kyotakuPoints = view.kyotakuCount * rules.riichiStickPoints;
+      kyotakuNote.textContent = isEnglish
+        ? !round.abortiveDrawReason && isGameClosing
+          ? `${view.kyotakuCount} riichi ${view.kyotakuCount === 1 ? 'stick' : 'sticks'} (${formatMahjongPoints(kyotakuPoints, language)}) will be added to the final leader's score.`
+          : `${view.kyotakuCount} riichi ${view.kyotakuCount === 1 ? 'stick' : 'sticks'} (${formatMahjongPoints(kyotakuPoints, language)}) carry over to the next hand.`
+        : !round.abortiveDrawReason && isGameClosing
+          ? `供託リーチ棒 ${view.kyotakuCount}本（${kyotakuPoints.toLocaleString()}点）は終局時の最終トップに加算されます。`
+          : `供託リーチ棒 ${view.kyotakuCount}本（${kyotakuPoints.toLocaleString()}点）は次局へ持ち越されます。`;
       scoresWrap.appendChild(kyotakuNote);
     }
 
     const desc = document.createElement('div');
     desc.className = 'progression-reason-note';
-    desc.textContent = formatNextRoundDescription(view, round);
+    desc.textContent = formatNextRoundDescription(view, round, language);
     scoresWrap.appendChild(desc);
 
     scoresWrap.appendChild(
@@ -2148,6 +2273,7 @@ function renderRoundEndOverlay(
         false,
         round.roundScoreDeltas,
         view.initialDealerIndex,
+        language,
       ),
     );
     overlay.appendChild(scoresWrap);
@@ -2156,13 +2282,21 @@ function renderRoundEndOverlay(
       const nextBtn = document.createElement('button');
       nextBtn.type = 'button';
       nextBtn.className = 'btn btn-primary';
-      nextBtn.textContent = isGameClosing ? '結果を見る' : '次の局へ';
+      nextBtn.textContent = isEnglish
+        ? isGameClosing
+          ? 'View final results'
+          : 'Next hand'
+        : isGameClosing
+          ? '結果を見る'
+          : '次の局へ';
       nextBtn.addEventListener('click', handlers.onAdvanceRound);
       overlay.appendChild(nextBtn);
     } else {
       const waitMsg = document.createElement('div');
       waitMsg.className = 'hub-sub';
-      waitMsg.textContent = 'ホストが次へ進めるのを待っています...';
+      waitMsg.textContent = isEnglish
+        ? 'Waiting for the host to continue…'
+        : 'ホストが次へ進めるのを待っています...';
       overlay.appendChild(waitMsg);
     }
   };
@@ -2187,7 +2321,7 @@ function renderRoundEndOverlay(
   }${isCutinPlaying ? ' is-ron-cutin-playing' : ''}`;
 
   if (isCutinPlaying && ronContext && cutinState) {
-    const cutinStage = createRonCutinStage(ronContext);
+    const cutinStage = createRonCutinStage(ronContext, language);
     const finishCutin = (): void => {
       if (cutinState.timer) {
         clearTimeout(cutinState.timer);
@@ -2225,7 +2359,11 @@ function renderRoundEndOverlay(
   container.appendChild(backdrop);
 }
 
-function createRonCutinStage(ronContext: RonVisualContext): HTMLElement {
+function createRonCutinStage(
+  ronContext: RonVisualContext,
+  language: TableLanguage = 'ja',
+): HTMLElement {
+  const isEnglish = language === 'en';
   const stage = document.createElement('div');
   stage.className = `ron-cutin-stage${
     ronContext.isHighHand ? ' is-high-hand' : ''
@@ -2261,11 +2399,17 @@ function createRonCutinStage(ronContext: RonVisualContext): HTMLElement {
 
   const bigWord = document.createElement('div');
   bigWord.className = 'ron-cutin-word';
-  bigWord.textContent = ronContext.isTripleRon
-    ? 'トリプルロン!!'
-    : ronContext.isDoubleRon
-      ? 'ダブロン!!'
-      : 'ロン!!';
+  bigWord.textContent = isEnglish
+    ? ronContext.isTripleRon
+      ? 'Triple!!'
+      : ronContext.isDoubleRon
+        ? 'Double!!'
+        : 'Ron!!'
+    : ronContext.isTripleRon
+      ? 'トリプルロン!!'
+      : ronContext.isDoubleRon
+        ? 'ダブロン!!'
+        : 'ロン!!';
 
   leftCol.append(subEn, bigWord);
   banner.appendChild(leftCol);
@@ -2285,8 +2429,7 @@ function createRonCutinStage(ronContext: RonVisualContext): HTMLElement {
 
     const tileLbl = document.createElement('span');
     tileLbl.className = 'ron-cutin-tile-label';
-    const tilePrefix = ronContext.winningTile.isRed ? '赤' : '';
-    tileLbl.textContent = `和了牌 ${tilePrefix}${formatTileLabel(ronContext.winningTile.kind)}`;
+    tileLbl.textContent = `${isEnglish ? 'Winning tile' : '和了牌'} ${formatCallTileForTable(ronContext.winningTile, language)}`;
 
     tileSpot.append(ring, tileEl, tileLbl);
     banner.appendChild(tileSpot);
@@ -2297,13 +2440,15 @@ function createRonCutinStage(ronContext: RonVisualContext): HTMLElement {
 
   const winnerEl = document.createElement('div');
   winnerEl.className = 'ron-cutin-winners';
-  winnerEl.textContent = ronContext.winnerNames.join(' ・ ');
+  winnerEl.textContent = ronContext.winnerNames.join(isEnglish ? ' · ' : ' ・ ');
   metaCol.appendChild(winnerEl);
 
   if (ronContext.loserName) {
     const loserEl = document.createElement('div');
     loserEl.className = 'ron-cutin-loser';
-    loserEl.textContent = `放銃: ${ronContext.loserName}`;
+    loserEl.textContent = isEnglish
+      ? `Deal-in: ${ronContext.loserName}`
+      : `放銃: ${ronContext.loserName}`;
     metaCol.appendChild(loserEl);
   }
 
@@ -2318,7 +2463,7 @@ function createRonCutinStage(ronContext: RonVisualContext): HTMLElement {
 
   const skipHint = document.createElement('div');
   skipHint.className = 'ron-cutin-skip';
-  skipHint.textContent = 'クリックでスキップ';
+  skipHint.textContent = isEnglish ? 'Click to skip' : 'クリックでスキップ';
 
   stage.append(flashVeil, speedlines, slashBeam, banner, skipHint);
   return stage;
@@ -2339,6 +2484,7 @@ function renderMeldGroup(
     animateMeld?: boolean;
     side?: SeatSide;
     doraKinds?: ReadonlySet<TileKind>;
+    language?: TableLanguage;
   } = {},
 ): HTMLElement {
   const small = options.small ?? true;
@@ -2353,7 +2499,7 @@ function renderMeldGroup(
 
   const label = document.createElement('span');
   label.className = 'meld-label';
-  label.textContent = MELD_TYPE_LABELS[meld.type];
+  label.textContent = formatMeldForTable(meld.type, options.language ?? 'ja');
   group.appendChild(label);
 
   const tiles = document.createElement('div');
@@ -2398,6 +2544,7 @@ function renderKitaGroup(
   animateKita = false,
   side: SeatSide = 'self',
   doraKinds?: ReadonlySet<TileKind>,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
   const group = document.createElement('div');
   group.className = `meld-group meld-group-kita${
@@ -2411,7 +2558,9 @@ function renderKitaGroup(
 
   const label = document.createElement('span');
   label.className = 'meld-label';
-  label.textContent = `抜北 ×${kitaTiles.length}`;
+  label.textContent = language === 'en'
+    ? `North extraction ×${kitaTiles.length}`
+    : `抜北 ×${kitaTiles.length}`;
   group.appendChild(label);
 
   const tiles = document.createElement('div');
@@ -2432,8 +2581,10 @@ function renderAgariWinnerCard(
   agari: RoundAgariWinner,
   players: readonly PublicPlayerView[],
   dealerIndex: number,
-  doraKinds?: ReadonlySet<TileKind>,
+  doraKinds: ReadonlySet<TileKind> | undefined,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
+  const isEnglish = language === 'en';
   const card = document.createElement('div');
   card.className = 'agari-result-card';
 
@@ -2449,18 +2600,27 @@ function renderAgariWinnerCard(
 
   const who = document.createElement('div');
   who.className = 'agari-who';
-  const winSourceText =
-    agari.winType === 'tsumo'
+  const winSourceText = isEnglish
+    ? agari.winType === 'tsumo'
+      ? 'Tsumo'
+      : `Ron from ${loserPlayer?.name ?? 'unknown'}`
+    : agari.winType === 'tsumo'
       ? 'ツモ和了'
       : `${loserPlayer?.name ?? ''} からロン`;
-  who.textContent = `${winnerPlayer?.name ?? agari.playerId}（${isOya ? '親' : '子'}）— ${winSourceText}`;
+  who.textContent = isEnglish
+    ? `${winnerPlayer?.name ?? agari.playerId} (${isOya ? 'Dealer' : 'Non-dealer'}) — ${winSourceText}`
+    : `${winnerPlayer?.name ?? agari.playerId}（${isOya ? '親' : '子'}）— ${winSourceText}`;
 
   const scoreBadge = document.createElement('div');
   scoreBadge.className = 'agari-score-badge';
-  scoreBadge.textContent =
-    agari.honbaPointsAwarded > 0
-      ? `${agari.scoreLabel} / ${agari.pointsAwarded.toLocaleString()}点 (+本場 ${agari.honbaPointsAwarded.toLocaleString()}点)`
-      : `${agari.scoreLabel} / ${agari.pointsAwarded.toLocaleString()}点`;
+  const scoreLabel = formatScoreLabelForTable(agari.scoreLabel, language);
+  scoreBadge.textContent = isEnglish
+    ? agari.honbaPointsAwarded > 0
+      ? `${scoreLabel} / ${formatMahjongPoints(agari.pointsAwarded, language)} (+ honba ${formatMahjongPoints(agari.honbaPointsAwarded, language)})`
+      : `${scoreLabel} / ${formatMahjongPoints(agari.pointsAwarded, language)}`
+    : agari.honbaPointsAwarded > 0
+      ? `${scoreLabel} / ${agari.pointsAwarded.toLocaleString()}点 (+本場 ${agari.honbaPointsAwarded.toLocaleString()}点)`
+      : `${scoreLabel} / ${agari.pointsAwarded.toLocaleString()}点`;
 
   header.append(who, scoreBadge);
   card.appendChild(header);
@@ -2489,13 +2649,18 @@ function renderAgariWinnerCard(
 
   for (const meld of agari.melds) {
     tilesRow.appendChild(
-      renderMeldGroup(meld, { ankanHidden: true, small: true, doraKinds }),
+      renderMeldGroup(meld, {
+        ankanHidden: true,
+        small: true,
+        doraKinds,
+        language,
+      }),
     );
   }
 
   if (agari.kitaTiles.length > 0) {
     tilesRow.appendChild(
-      renderKitaGroup(agari.kitaTiles, true, false, 'self', doraKinds),
+      renderKitaGroup(agari.kitaTiles, true, false, 'self', doraKinds, language),
     );
   }
 
@@ -2508,32 +2673,46 @@ function renderAgariWinnerCard(
   for (const y of agari.yaku) {
     const chip = document.createElement('span');
     chip.className = `yaku-chip${y.isYakuman ? ' is-yakuman' : ''}`;
-    chip.textContent = y.isYakuman
-      ? (y.yakumanMultiplier ?? 1) >= 2
-        ? `${y.name} ダブル役満`
-        : `${y.name} 役満`
-      : `${y.name} ${y.han}翻`;
+    const yakuName = formatYakuForTable(y.id, y.name, language);
+    const yakumanMultiplier = y.yakumanMultiplier ?? 1;
+    chip.textContent = isEnglish
+      ? y.isYakuman
+        ? yakumanMultiplier >= 2
+          ? `${yakuName} ×${yakumanMultiplier} Yakuman`
+          : `${yakuName} (Yakuman)`
+        : `${yakuName} ${y.han} han`
+      : y.isYakuman
+        ? yakumanMultiplier >= 2
+          ? `${yakuName} ダブル役満`
+          : `${yakuName} 役満`
+        : `${yakuName} ${y.han}翻`;
     yakuList.appendChild(chip);
   }
 
   if (!agari.isYakuman && agari.doraCount > 0) {
     const doraChip = document.createElement('span');
     doraChip.className = 'yaku-chip is-dora';
-    doraChip.textContent = `ドラ ${agari.doraCount}翻`;
+    doraChip.textContent = isEnglish
+      ? `Dora ${agari.doraCount} han`
+      : `ドラ ${agari.doraCount}翻`;
     yakuList.appendChild(doraChip);
   }
 
   if (!agari.isYakuman && agari.uraDoraCount > 0) {
     const uraChip = document.createElement('span');
     uraChip.className = 'yaku-chip is-dora';
-    uraChip.textContent = `裏ドラ ${agari.uraDoraCount}翻`;
+    uraChip.textContent = isEnglish
+      ? `Ura-dora ${agari.uraDoraCount} han`
+      : `裏ドラ ${agari.uraDoraCount}翻`;
     yakuList.appendChild(uraChip);
   }
 
   if (!agari.isYakuman && agari.kitaCount > 0) {
     const kitaChip = document.createElement('span');
     kitaChip.className = 'yaku-chip is-dora';
-    kitaChip.textContent = `抜北 ${agari.kitaCount}翻`;
+    kitaChip.textContent = isEnglish
+      ? `North extraction ${agari.kitaCount} han`
+      : `抜北 ${agari.kitaCount}翻`;
     yakuList.appendChild(kitaChip);
   }
 
@@ -2542,13 +2721,20 @@ function renderAgariWinnerCard(
   const summary = document.createElement('div');
   summary.className = 'hub-sub';
   const totalWithHonba = agari.pointsAwarded + agari.honbaPointsAwarded;
-  const honbaDetail =
-    agari.honbaPointsAwarded > 0
+  const honbaDetail = isEnglish
+    ? agari.honbaPointsAwarded > 0
+      ? ` + honba ${formatMahjongPoints(agari.honbaPointsAwarded, language)} = total ${formatMahjongPoints(totalWithHonba, language)}`
+      : ''
+    : agari.honbaPointsAwarded > 0
       ? ` + 本場 ${agari.honbaPointsAwarded.toLocaleString()}点 = 計 ${totalWithHonba.toLocaleString()}点`
       : '';
   summary.textContent = agari.isYakuman
-    ? `${agari.scoreLabel}（${agari.pointsAwarded.toLocaleString()}点${honbaDetail}）`
-    : `${agari.han}翻 ${agari.fu}符 — ${agari.scoreLabel}（${agari.pointsAwarded.toLocaleString()}点${honbaDetail}）`;
+    ? isEnglish
+      ? `${scoreLabel} (${formatMahjongPoints(agari.pointsAwarded, language)}${honbaDetail})`
+      : `${scoreLabel}（${agari.pointsAwarded.toLocaleString()}点${honbaDetail}）`
+    : isEnglish
+      ? `${agari.han} han ${agari.fu} fu — ${scoreLabel} (${formatMahjongPoints(agari.pointsAwarded, language)}${honbaDetail})`
+      : `${agari.han}翻 ${agari.fu}符 — ${scoreLabel}（${agari.pointsAwarded.toLocaleString()}点${honbaDetail}）`;
   card.appendChild(summary);
 
   return card;
@@ -2561,7 +2747,9 @@ function renderAgariWinnerCard(
 function renderDoraPanel(
   view: StateView,
   newlyRevealedDoraIndices?: Set<number>,
+  language: TableLanguage = 'ja',
 ): HTMLElement | null {
+  const isEnglish = language === 'en';
   const round = view.round;
   if (!round) return null;
   const rules = deriveRules(view.ruleConfig);
@@ -2569,7 +2757,7 @@ function renderDoraPanel(
 
   const panel = document.createElement('div');
   panel.className = 'dora-panel';
-  panel.setAttribute('aria-label', 'ドラ表示');
+  panel.setAttribute('aria-label', isEnglish ? 'Dora indicators' : 'ドラ表示');
 
   const box = document.createElement('div');
   box.className = 'dora-panel-box';
@@ -2599,12 +2787,14 @@ function renderDoraPanel(
 
   const kyotakuItem = document.createElement('span');
   kyotakuItem.className = 'dora-stick-item';
-  kyotakuItem.title = `供託リーチ棒 ${view.kyotakuCount}本 (${(view.kyotakuCount * rules.riichiStickPoints).toLocaleString()}点)`;
+  kyotakuItem.title = isEnglish
+    ? `Riichi sticks on table: ${view.kyotakuCount} (${formatMahjongPoints(view.kyotakuCount * rules.riichiStickPoints, language)})`
+    : `供託リーチ棒 ${view.kyotakuCount}本 (${(view.kyotakuCount * rules.riichiStickPoints).toLocaleString()}点)`;
   kyotakuItem.innerHTML = `<span class="stick-icon stick-riichi" aria-hidden="true"></span><span>× ${view.kyotakuCount}</span>`;
 
   const honbaItem = document.createElement('span');
   honbaItem.className = 'dora-stick-item';
-  honbaItem.title = `本場 ${round.honba}本場`;
+  honbaItem.title = isEnglish ? `Honba ${round.honba}` : `本場 ${round.honba}本場`;
   honbaItem.innerHTML = `<span class="stick-icon stick-honba" aria-hidden="true"></span><span>× ${round.honba}</span>`;
 
   sticks.append(kyotakuItem, honbaItem);
@@ -2612,7 +2802,9 @@ function renderDoraPanel(
   if (round.kanCount > 0) {
     const kanTag = document.createElement('span');
     kanTag.className = 'dora-kan-tag';
-    kanTag.textContent = `槓${round.kanCount}/${rules.maxKansPerRound}`;
+    kanTag.textContent = isEnglish
+      ? `Kan ${round.kanCount}/${rules.maxKansPerRound}`
+      : `槓${round.kanCount}/${rules.maxKansPerRound}`;
     sticks.appendChild(kanTag);
   }
 
@@ -2621,21 +2813,30 @@ function renderDoraPanel(
   const mode = document.createElement('div');
   mode.className = 'dora-panel-mode';
   const lengthJa = view.ruleConfig.gameLength === 'tonpuu' ? '東風戦' : '半荘戦';
-  const roomLabel = formatRoomDisplayName(view.roomCode);
+  const lengthLabel = isEnglish
+    ? view.ruleConfig.gameLength === 'tonpuu'
+      ? 'Tonpuu'
+      : 'Hanchan'
+    : lengthJa;
+  const roomLabel = formatRoomForTable(view.roomCode, language);
   const connectedSpecCount = (view.spectators ?? []).filter(
     (s) => s.connected,
   ).length;
   mode.textContent =
     connectedSpecCount > 0
-      ? `${view.ruleConfig.playerCount}人${lengthJa}・${roomLabel}（観戦${connectedSpecCount}）`
-      : `${view.ruleConfig.playerCount}人${lengthJa}・${roomLabel}`;
+      ? isEnglish
+        ? `${view.ruleConfig.playerCount}-player ${lengthLabel} · ${roomLabel} (${connectedSpecCount} watching)`
+        : `${view.ruleConfig.playerCount}人${lengthJa}・${roomLabel}（観戦${connectedSpecCount}）`
+      : isEnglish
+        ? `${view.ruleConfig.playerCount}-player ${lengthLabel} · ${roomLabel}`
+        : `${view.ruleConfig.playerCount}人${lengthJa}・${roomLabel}`;
 
   panel.append(box, mode);
 
   if (!rules.honbaBonus && round.honba > 0) {
     const honbaNote = document.createElement('div');
     honbaNote.className = 'honba-note';
-    honbaNote.textContent = '本場加算なし';
+    honbaNote.textContent = isEnglish ? 'No honba bonus' : '本場加算なし';
     panel.appendChild(honbaNote);
   }
 
@@ -2650,26 +2851,29 @@ function renderTableChrome(
   const bar = document.createElement('div');
   bar.className = 'table-chrome';
 
-  const unread = uiState.unreadChatCount ?? 0;
-  const chatBtn = document.createElement('button');
-  chatBtn.type = 'button';
-  chatBtn.className = `table-chrome-btn table-chrome-chat${unread > 0 ? ' has-unread' : ''}`;
-  chatBtn.title = 'チャットを開く';
-  chatBtn.textContent = 'チャット';
-  if (unread > 0) {
-    const badge = document.createElement('span');
-    badge.className = 'chat-unread-badge';
-    badge.textContent = unread > 9 ? '9+' : String(unread);
-    chatBtn.appendChild(badge);
+  const isEnglish = uiState.language === 'en';
+  if (!uiState.hideChat) {
+    const unread = uiState.unreadChatCount ?? 0;
+    const chatBtn = document.createElement('button');
+    chatBtn.type = 'button';
+    chatBtn.className = `table-chrome-btn table-chrome-chat${unread > 0 ? ' has-unread' : ''}`;
+    chatBtn.title = isEnglish ? 'Open chat' : 'チャットを開く';
+    chatBtn.textContent = isEnglish ? 'Chat' : 'チャット';
+    if (unread > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'chat-unread-badge';
+      badge.textContent = unread > 9 ? '9+' : String(unread);
+      chatBtn.appendChild(badge);
+    }
+    chatBtn.addEventListener('click', () => handlers.onOpenChat?.());
+    bar.appendChild(chatBtn);
   }
-  chatBtn.addEventListener('click', () => handlers.onOpenChat?.());
-  bar.appendChild(chatBtn);
 
   const settingsBtn = document.createElement('button');
   settingsBtn.type = 'button';
   settingsBtn.className = 'table-chrome-btn table-chrome-settings';
-  settingsBtn.textContent = '設定';
-  settingsBtn.title = '表示設定を開く';
+  settingsBtn.textContent = isEnglish ? 'Settings' : '設定';
+  settingsBtn.title = isEnglish ? 'Open display settings' : '表示設定を開く';
   settingsBtn.addEventListener('click', () => handlers.onOpenSettings?.());
   bar.appendChild(settingsBtn);
 
@@ -2677,8 +2881,8 @@ function renderTableChrome(
     const leave = document.createElement('button');
     leave.type = 'button';
     leave.className = 'table-chrome-btn table-chrome-leave';
-    leave.textContent = '退出';
-    leave.title = '対局を離れてロビーに戻る';
+    leave.textContent = isEnglish ? 'Leave' : '退出';
+    leave.title = isEnglish ? 'Leave this game' : '対局を離れてロビーに戻る';
     leave.addEventListener('click', () => handlers.onLeaveGame?.());
     bar.appendChild(leave);
   }
@@ -2712,23 +2916,28 @@ function renderLeftActionBar(
     return btn;
   };
 
+  const isEnglish = uiState.language === 'en';
   bar.append(
-    makeTab('理', '自動理牌（有効）', true),
     makeTab(
-      '和',
-      '自動和了（ONでツモ・ロンを自動実行）',
+      isEnglish ? 'S' : '理',
+      isEnglish ? 'Automatic tile sorting' : '自動理牌（有効）',
+      true,
+    ),
+    makeTab(
+      isEnglish ? 'W' : '和',
+      isEnglish ? 'Auto-win: declare tsumo or ron automatically' : '自動和了（ONでツモ・ロンを自動実行）',
       Boolean(uiState.autoAgariEnabled),
       () => handlers.onToggleAutoAgari?.(!uiState.autoAgariEnabled),
     ),
     makeTab(
-      '鳴',
-      '鳴き無し（ONでポン・チー・カンを自動パス）',
+      isEnglish ? 'C' : '鳴',
+      isEnglish ? 'Auto-pass calls when enabled' : '鳴き無し（ONでポン・チー・カンを自動パス）',
       Boolean(uiState.autoNoCallEnabled),
       () => handlers.onToggleAutoNoCall?.(!uiState.autoNoCallEnabled),
     ),
     makeTab(
-      '切',
-      'リーチ後ツモ切り（ONで自動ツモ切り）',
+      isEnglish ? 'D' : '切',
+      isEnglish ? 'Auto-discard after riichi when enabled' : 'リーチ後ツモ切り（ONで自動ツモ切り）',
       uiState.autoTsumogiriEnabled,
       () => handlers.onToggleAutoTsumogiri?.(!uiState.autoTsumogiriEnabled),
     ),
@@ -2765,7 +2974,9 @@ function getSeatPlayersMap(view: StateView): Map<SeatSide, PublicPlayerView> {
 function renderCenterHub(
   view: StateView,
   diff?: RenderDiffSummary,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
+  const isEnglish = language === 'en';
   const wrap = document.createElement('div');
   wrap.className = 'seat-center';
 
@@ -2775,7 +2986,7 @@ function renderCenterHub(
   const round = view.round;
   const bySide = getSeatPlayersMap(view);
 
-  hub.appendChild(renderCompass(view, bySide));
+  hub.appendChild(renderCompass(view, bySide, language));
 
   const scoresLayer = document.createElement('div');
   scoresLayer.className = 'console-scores';
@@ -2811,7 +3022,7 @@ function renderCenterHub(
         stick.className = `console-riichi-stick${
           diff?.newlyRiichiSides.has(side) ? ' is-riichi-stick-placed' : ''
         }`;
-        stick.setAttribute('aria-label', 'リーチ棒');
+        stick.setAttribute('aria-label', isEnglish ? 'Riichi stick' : 'リーチ棒');
         cell.appendChild(stick);
       }
     }
@@ -2825,12 +3036,18 @@ function renderCenterHub(
   const roundLabel = document.createElement('div');
   roundLabel.className = 'round-label';
   roundLabel.textContent = round
-    ? formatRoundName(round.roundWind, round.kyokuNumber)
-    : '対局';
+    ? formatRoundForTable(round.roundWind, round.kyokuNumber, language)
+    : isEnglish
+      ? 'Game'
+      : '対局';
 
   const wallCounter = document.createElement('div');
   wallCounter.className = 'wall-counter';
-  wallCounter.textContent = round ? `余 ${round.remainingWallCount}` : '';
+  wallCounter.textContent = round
+    ? isEnglish
+      ? `${round.remainingWallCount} left`
+      : `余 ${round.remainingWallCount}`
+    : '';
 
   core.append(roundLabel, wallCounter);
 
@@ -2842,8 +3059,8 @@ function renderCenterHub(
     if (dealer) {
       const oyaPill = document.createElement('span');
       oyaPill.className = 'console-meta-pill console-oya-pill';
-      oyaPill.title = `親: ${dealer.name}`;
-      oyaPill.textContent = `親 ${dealer.name}`;
+      oyaPill.title = isEnglish ? `Dealer: ${dealer.name}` : `親: ${dealer.name}`;
+      oyaPill.textContent = isEnglish ? `Dealer ${dealer.name}` : `親 ${dealer.name}`;
       metaRow.appendChild(oyaPill);
     }
 
@@ -2852,13 +3069,15 @@ function renderCenterHub(
 
     const honbaTag = document.createElement('span');
     honbaTag.className = `console-honba${round.honba > 0 ? ' is-active' : ''}`;
-    honbaTag.textContent = `${round.honba}本`;
+    honbaTag.textContent = isEnglish ? `${round.honba} honba` : `${round.honba}本`;
 
     const kyotakuTag = document.createElement('span');
     kyotakuTag.className = `console-kyotaku${
       view.kyotakuCount > 0 ? ' is-active' : ''
     }`;
-    kyotakuTag.title = `供託 ${view.kyotakuCount}本`;
+    kyotakuTag.title = isEnglish
+      ? `Riichi sticks on table: ${view.kyotakuCount}`
+      : `供託 ${view.kyotakuCount}本`;
     kyotakuTag.innerHTML = `<span class="stick-icon stick-riichi" aria-hidden="true"></span><span>${view.kyotakuCount}</span>`;
 
     sticksMeta.append(honbaTag, kyotakuTag);
@@ -2877,6 +3096,7 @@ function renderCenterHub(
 function renderCompass(
   view: StateView,
   bySide: Map<SeatSide, PublicPlayerView> = getSeatPlayersMap(view),
+  language: TableLanguage = 'ja',
 ): HTMLElement {
   const ring = document.createElement('div');
   ring.className = 'table-compass';
@@ -2902,13 +3122,13 @@ function renderCompass(
     if (player.seatWind) {
       const wind = document.createElement('span');
       wind.className = `compass-wind${player.isDealer ? ' is-dealer' : ''}`;
-      wind.textContent = windToJa(player.seatWind);
+      wind.textContent = formatWindShortForTable(player.seatWind, language);
       slot.appendChild(wind);
     }
     if (player.isRiichi) {
       const riichi = document.createElement('span');
       riichi.className = 'compass-riichi';
-      riichi.textContent = 'リーチ';
+      riichi.textContent = language === 'en' ? 'Riichi' : 'リーチ';
       slot.appendChild(riichi);
     }
     ring.appendChild(slot);
@@ -2920,6 +3140,7 @@ function renderCompass(
 function createSeatAvatar(
   player: PublicPlayerView,
   isSelf: boolean,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
   const frame = document.createElement('div');
   frame.className = `seat-avatar${isSelf ? ' is-self' : ''}${
@@ -2934,7 +3155,8 @@ function createSeatAvatar(
     N: { bg1: '#3d255e', bg2: '#1b102d', accent: '#d8b4fe' },
   };
   const pal = palettes[player.seatWind ?? 'E'] ?? palettes.E!;
-  const initial = Array.from(player.name.trim())[0] ?? (isSelf ? '自' : '家');
+  const initial = Array.from(player.name.trim())[0] ??
+    (language === 'en' ? (isSelf ? 'Y' : 'P') : (isSelf ? '自' : '家'));
 
   frame.innerHTML = `<svg viewBox="0 0 40 40" class="seat-avatar-svg"><defs><linearGradient id="av-${player.seatIndex}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${pal.bg1}"/><stop offset="100%" stop-color="${pal.bg2}"/></linearGradient></defs><rect width="40" height="40" rx="4" fill="url(#av-${player.seatIndex})"/><circle cx="20" cy="16" r="7.5" fill="${pal.accent}" fill-opacity="0.26" stroke="${pal.accent}" stroke-width="1.2"/><path d="M9 36c1.5-6.5 6-10 11-10s9.5 3.5 11 10" fill="${pal.accent}" fill-opacity="0.24" stroke="${pal.accent}" stroke-width="1.1"/><text x="20" y="20" text-anchor="middle" font-size="11" font-weight="800" fill="#f7f4ea">${escapeSvgText(initial)}</text></svg>`;
 
@@ -2955,7 +3177,9 @@ function renderSeatHeader(
   rank?: number,
   isSelfTurnGlow = false,
   chatBubble?: SeatChatBubble,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
+  const isEnglish = language === 'en';
   const header = document.createElement('div');
   header.className = `seat-header${player.isCurrentTurn ? ' is-turn' : ''}${
     isSelf && isSelfTurnGlow ? ' is-self-turn' : ''
@@ -2963,7 +3187,7 @@ function renderSeatHeader(
 
   const cardTop = document.createElement('div');
   cardTop.className = 'seat-card-top';
-  cardTop.appendChild(createSeatAvatar(player, isSelf));
+  cardTop.appendChild(createSeatAvatar(player, isSelf, language));
   if (chatBubble) {
     const bubble = document.createElement('div');
     bubble.className = `seat-chat-bubble${chatBubble.animate ? ' is-bubble-enter' : ''}${
@@ -2989,7 +3213,11 @@ function renderSeatHeader(
 
   const nameSpan = document.createElement('div');
   nameSpan.className = 'seat-name';
-  nameSpan.textContent = isSelf ? `${player.name}（あなた）` : player.name;
+  nameSpan.textContent = isSelf
+    ? isEnglish
+      ? `${player.name} (You)`
+      : `${player.name}（あなた）`
+    : player.name;
 
   const identity = document.createElement('div');
   identity.className = 'seat-identity';
@@ -2997,7 +3225,7 @@ function renderSeatHeader(
   if (rank !== undefined) {
     const rankBadge = document.createElement('span');
     rankBadge.className = `seat-rank-badge rank-${rank}`;
-    rankBadge.textContent = `${rank}位`;
+    rankBadge.textContent = formatRankForTable(rank, language);
     identity.appendChild(rankBadge);
   }
 
@@ -3011,44 +3239,55 @@ function renderSeatHeader(
   if (player.isDealer) {
     const oya = document.createElement('span');
     oya.className = 'oya-tag';
-    oya.textContent = '親';
+    oya.textContent = isEnglish ? 'Dealer' : '親';
     identity.appendChild(oya);
   }
 
   if (player.isDoubleRiichi || player.isRiichi) {
     const riichiTag = document.createElement('span');
     riichiTag.className = 'riichi-badge';
-    riichiTag.textContent = player.isDoubleRiichi ? 'Wリーチ' : 'リーチ';
+    riichiTag.textContent = isEnglish
+      ? player.isDoubleRiichi
+        ? 'Double riichi'
+        : 'Riichi'
+      : player.isDoubleRiichi
+        ? 'Wリーチ'
+        : 'リーチ';
     identity.appendChild(riichiTag);
   }
 
   if (player.kitaTiles.length > 0) {
     const kitaBadge = document.createElement('span');
     kitaBadge.className = 'kita-badge';
-    kitaBadge.title = `抜北 ${player.kitaTiles.length}枚`;
-    kitaBadge.setAttribute('aria-label', `抜北 ${player.kitaTiles.length}枚`);
-    kitaBadge.textContent = `北×${player.kitaTiles.length}`;
+    const kitaLabel = isEnglish
+      ? `North extraction ×${player.kitaTiles.length}`
+      : `抜北 ${player.kitaTiles.length}枚`;
+    kitaBadge.title = kitaLabel;
+    kitaBadge.setAttribute('aria-label', kitaLabel);
+    kitaBadge.textContent = isEnglish
+      ? `N×${player.kitaTiles.length}`
+      : `北×${player.kitaTiles.length}`;
     identity.appendChild(kitaBadge);
   }
 
   if (player.isCurrentTurn) {
     const turn = document.createElement('span');
     turn.className = 'turn-tag';
-    turn.textContent = '手番';
+    turn.textContent = isEnglish ? 'Turn' : '手番';
     identity.appendChild(turn);
   }
 
   if (isSelf && isSelfFuriten) {
     const furiten = document.createElement('span');
     furiten.className = 'furiten-badge';
-    furiten.textContent = 'フリテン（ロン不可）';
+    furiten.textContent = isEnglish ? 'Furiten (ron unavailable)' : 'フリテン（ロン不可）';
     identity.appendChild(furiten);
   }
 
   if (!player.connected) {
     const dc = document.createElement('span');
     dc.className = 'disconnect-tag';
-    dc.textContent = '切断';
+    dc.textContent = isEnglish ? 'Disconnected' : '切断';
     identity.appendChild(dc);
   }
 
@@ -3135,6 +3374,7 @@ function renderMeldsAndKita(
   newlyMeldedIndices?: Set<number>,
   newlyAddedKita = false,
   doraKinds?: ReadonlySet<TileKind>,
+  language: TableLanguage = 'ja',
 ): HTMLElement | null {
   if (player.melds.length === 0 && player.kitaTiles.length === 0) {
     return null;
@@ -3151,13 +3391,14 @@ function renderMeldsAndKita(
         animateMeld: newlyMeldedIndices?.has(idx) ?? false,
         side,
         doraKinds,
+        language,
       }),
     );
   });
 
   if (player.kitaTiles.length > 0) {
     row.appendChild(
-      renderKitaGroup(player.kitaTiles, true, newlyAddedKita, side, doraKinds),
+      renderKitaGroup(player.kitaTiles, true, newlyAddedKita, side, doraKinds, language),
     );
   }
 
@@ -3172,6 +3413,7 @@ function renderOpponentSeat(
   newlyMeldedIndices?: Set<number>,
   newlyAddedKita = false,
   chatBubble?: SeatChatBubble,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
   const doraKinds = getActiveDoraSet(view);
   const box = document.createElement('div');
@@ -3182,7 +3424,7 @@ function renderOpponentSeat(
 
   // 席情報（名前・自風・持ち点）は卓の外周側に置く
   box.appendChild(
-    renderSeatHeader(player, false, false, rank, false, chatBubble),
+    renderSeatHeader(player, false, false, rank, false, chatBubble, language),
   );
 
   // 外周（手牌）→ 副露 → 中央（河）の順に並べる入れ物
@@ -3228,6 +3470,7 @@ function renderOpponentSeat(
     newlyMeldedIndices,
     newlyAddedKita,
     doraKinds,
+    language,
   );
   if (meldsEl) {
     body.appendChild(meldsEl);
@@ -3275,8 +3518,11 @@ function getRelativeSeatLabel(
   return '上家';
 }
 
-function formatCallTileName(tile: { kind: TileKind; isRed: boolean }): string {
-  return `${tile.isRed ? '赤' : ''}${formatTileLabel(tile.kind)}`;
+function formatCallTileName(
+  tile: { kind: TileKind; isRed: boolean },
+  language: TableLanguage = 'ja',
+): string {
+  return formatCallTileForTable(tile, language);
 }
 
 function parseTileNumericRank(kind: TileKind): number {
@@ -3370,6 +3616,7 @@ function renderCallResponseBar(
   view: StateView,
   handlers: TableHandlers,
   onPreviewChange?: (ids: readonly string[], kind: CallPreviewKind | null) => void,
+  language: 'ja' | 'en' = 'ja',
 ): HTMLElement | null {
   const opts = view.myCallOptions;
   if (!opts) return null;
@@ -3384,6 +3631,7 @@ function renderCallResponseBar(
     playerCount,
   );
 
+  const isEnglish = language === 'en';
   const bar = document.createElement('div');
   bar.className = 'call-action-bar';
 
@@ -3392,13 +3640,25 @@ function renderCallResponseBar(
 
   const fromBadge = document.createElement('span');
   fromBadge.className = 'call-bar-from-badge';
-  fromBadge.textContent = relSeat;
+  fromBadge.textContent = isEnglish
+    ? relSeat === '上家'
+      ? 'Left'
+      : relSeat === '対面'
+        ? 'Across'
+        : relSeat === '下家'
+          ? 'Right'
+          : 'Self'
+    : relSeat;
 
   const title = document.createElement('span');
   title.className = 'call-bar-title';
   title.textContent = discarder
-    ? `${discarder.name} の打牌`
-    : '鳴き・ロン選択';
+    ? isEnglish
+      ? `${discarder.name}'s discard`
+      : `${discarder.name} の打牌`
+    : isEnglish
+      ? 'Call or ron'
+      : '鳴き・ロン選択';
 
   const targetWrap = document.createElement('span');
   targetWrap.className = 'call-bar-target';
@@ -3408,7 +3668,7 @@ function renderCallResponseBar(
   });
   const targetName = document.createElement('span');
   targetName.className = 'call-bar-target-name';
-  targetName.textContent = formatCallTileName(opts.discardedTile);
+  targetName.textContent = formatCallTileName(opts.discardedTile, language);
   targetWrap.append(targetTileEl, targetName);
 
   info.append(fromBadge, title, targetWrap);
@@ -3417,7 +3677,9 @@ function renderCallResponseBar(
     const timer = document.createElement('span');
     timer.className = 'call-timer';
     const secs = Math.ceil(view.responseRemainingMs / 1000);
-    timer.innerHTML = `残り <strong data-countdown-ms>${secs}</strong> 秒`;
+    timer.innerHTML = isEnglish
+      ? `<strong data-countdown-ms>${secs}</strong> seconds left`
+      : `残り <strong data-countdown-ms>${secs}</strong> 秒`;
     info.appendChild(timer);
   }
 
@@ -3432,8 +3694,10 @@ function renderCallResponseBar(
     btns.appendChild(
       createCallChoiceButton({
         variantClass: 'btn-ron btn-call-ron',
-        actionLabel: 'ロン',
-        detailLabel: `和了・${formatCallTileName(opts.discardedTile)}`,
+        actionLabel: isEnglish ? 'Ron' : 'ロン',
+        detailLabel: isEnglish
+          ? `Win · ${formatCallTileName(opts.discardedTile, language)}`
+          : `和了・${formatCallTileName(opts.discardedTile, language)}`,
         previewTiles: [opts.discardedTile],
         calledIndex: 0,
         isMeld: false,
@@ -3460,8 +3724,8 @@ function renderCallResponseBar(
     btns.appendChild(
       createCallChoiceButton({
         variantClass: 'btn-call btn-call-pon',
-        actionLabel: 'ポン',
-        detailLabel: `${formatCallTileName(opts.discardedTile)} ×3`,
+        actionLabel: isEnglish ? 'Pon' : 'ポン',
+        detailLabel: `${formatCallTileName(opts.discardedTile, language)} ×3`,
         previewTiles: [ponTile0, opts.discardedTile, ponTile1],
         calledIndex: 1,
         isMeld: true,
@@ -3494,8 +3758,8 @@ function renderCallResponseBar(
     btns.appendChild(
       createCallChoiceButton({
         variantClass: 'btn-call btn-call-kan',
-        actionLabel: '大明槓',
-        detailLabel: `${formatCallTileName(opts.discardedTile)} ×4`,
+        actionLabel: isEnglish ? 'Open kan' : '大明槓',
+        detailLabel: `${formatCallTileName(opts.discardedTile, language)} ×4`,
         previewTiles: [kanTile0, opts.discardedTile, kanTile1, kanTile2],
         calledIndex: 1,
         isMeld: true,
@@ -3525,8 +3789,10 @@ function renderCallResponseBar(
     btns.appendChild(
       createCallChoiceButton({
         variantClass: 'btn-call btn-call-chi',
-        actionLabel: 'チー',
-        detailLabel: `手: ${formatCallTileName(t1)}・${formatCallTileName(t2)}`,
+        actionLabel: isEnglish ? 'Chi' : 'チー',
+        detailLabel: isEnglish
+          ? `Hand: ${formatCallTileName(t1, language)} + ${formatCallTileName(t2, language)}`
+          : `手: ${formatCallTileName(t1, language)}・${formatCallTileName(t2, language)}`,
         previewTiles: meldItems.map((item) => item.tile),
         calledIndex,
         isMeld: true,
@@ -3546,7 +3812,7 @@ function renderCallResponseBar(
   const passBtn = document.createElement('button');
   passBtn.type = 'button';
   passBtn.className = 'btn btn-secondary btn-call-pass';
-  passBtn.textContent = 'スルー';
+  passBtn.textContent = isEnglish ? 'Pass' : 'スルー';
   passBtn.addEventListener('click', () =>
     handlers.onCallResponse({ type: 'pass' }),
   );
@@ -3580,14 +3846,21 @@ function renderSelfTurnActionsBar(
     return null;
   }
 
+  const language = uiState.language ?? 'ja';
+  const isEnglish = language === 'en';
   const doraKinds = getActiveDoraSet(view);
   const bar = document.createElement('div');
   bar.className = 'self-action-bar';
 
   const label = document.createElement('span');
   label.className = 'hub-sub';
-  label.textContent =
-    player.isRiichi && !hasTurnAction ? 'リーチ待機中:' : '手番アクション:';
+  label.textContent = isEnglish
+    ? player.isRiichi && !hasTurnAction
+      ? 'Riichi wait:'
+      : 'Your action:'
+    : player.isRiichi && !hasTurnAction
+      ? 'リーチ待機中:'
+      : '手番アクション:';
   bar.appendChild(label);
 
   const btns = document.createElement('div');
@@ -3598,7 +3871,7 @@ function renderSelfTurnActionsBar(
     tsumoBtn.type = 'button';
     tsumoBtn.className = 'btn btn-ron btn-with-tiles';
     const textSpan = document.createElement('span');
-    textSpan.textContent = 'ツモ和了';
+    textSpan.textContent = isEnglish ? 'Tsumo' : 'ツモ和了';
     tsumoBtn.appendChild(textSpan);
     if (view.myDrawnTile) {
       tsumoBtn.appendChild(
@@ -3616,8 +3889,12 @@ function renderSelfTurnActionsBar(
       ? 'btn btn-secondary'
       : 'btn btn-riichi';
     riichiBtn.textContent = uiState.riichiSelectingMode
-      ? 'リーチ宣言キャンセル'
-      : 'リーチ';
+      ? isEnglish
+        ? 'Cancel riichi'
+        : 'リーチ宣言キャンセル'
+      : isEnglish
+        ? 'Riichi'
+        : 'リーチ';
     riichiBtn.addEventListener('click', () => {
       handlers.onToggleRiichiMode?.(!uiState.riichiSelectingMode);
     });
@@ -3639,7 +3916,9 @@ function renderSelfTurnActionsBar(
       btn.type = 'button';
       btn.className = 'btn btn-call btn-call-kan btn-with-tiles';
       const textSpan = document.createElement('span');
-      textSpan.textContent = `暗槓 (${formatTileLabel(kind)})`;
+      textSpan.textContent = isEnglish
+        ? `Closed kan (${formatTileForTable(kind, language)})`
+        : `暗槓 (${formatTileForTable(kind, language)})`;
       btn.append(textSpan, createActionTilePreview([sample], doraKinds));
       btn.addEventListener('click', () => handlers.onDeclareAnkan(kind));
       btns.appendChild(btn);
@@ -3647,12 +3926,14 @@ function renderSelfTurnActionsBar(
 
     for (const tileId of actions.canKakanTileIds) {
       const tile = allMyTiles.find((t) => t.id === tileId);
-      const tileLabel = tile ? formatTileLabel(tile.kind) : tileId;
+      const tileLabel = tile ? formatTileForTable(tile.kind, language) : tileId;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-call btn-call-kan btn-with-tiles';
       const textSpan = document.createElement('span');
-      textSpan.textContent = `加槓 (${tileLabel})`;
+      textSpan.textContent = isEnglish
+        ? `Added kan (${tileLabel})`
+        : `加槓 (${tileLabel})`;
       btn.appendChild(textSpan);
       if (tile) {
         btn.appendChild(createActionTilePreview([tile], doraKinds));
@@ -3672,7 +3953,7 @@ function renderSelfTurnActionsBar(
       btn.type = 'button';
       btn.className = 'btn btn-kita btn-with-tiles';
       const textSpan = document.createElement('span');
-      textSpan.textContent = '抜北 (北)';
+      textSpan.textContent = isEnglish ? 'North extraction (N)' : '抜北 (北)';
       btn.append(textSpan, createActionTilePreview([kitaSample], doraKinds));
       btn.addEventListener('click', () => handlers.onDeclareKita(firstKitaId));
       btns.appendChild(btn);
@@ -3682,7 +3963,7 @@ function renderSelfTurnActionsBar(
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-abortive';
-      btn.textContent = '九種九牌（流局）';
+      btn.textContent = isEnglish ? 'Nine terminals (draw)' : '九種九牌（流局）';
       btn.addEventListener('click', handlers.onDeclareKyuushuKyuuhai);
       btns.appendChild(btn);
     }
@@ -3694,7 +3975,9 @@ function renderSelfTurnActionsBar(
     autoBtn.className = uiState.autoTsumogiriEnabled
       ? 'btn btn-call'
       : 'btn btn-secondary';
-    autoBtn.textContent = `自動ツモ切り: ${uiState.autoTsumogiriEnabled ? 'ON' : 'OFF'}`;
+    autoBtn.textContent = isEnglish
+      ? `Auto tsumogiri: ${uiState.autoTsumogiriEnabled ? 'ON' : 'OFF'}`
+      : `自動ツモ切り: ${uiState.autoTsumogiriEnabled ? 'ON' : 'OFF'}`;
     autoBtn.addEventListener('click', () => {
       handlers.onToggleAutoTsumogiri?.(!uiState.autoTsumogiriEnabled);
     });
@@ -3705,7 +3988,12 @@ function renderSelfTurnActionsBar(
   return bar;
 }
 
-function buildTurnPrompt(view: StateView, canDiscardNow: boolean): HTMLElement {
+function buildTurnPrompt(
+  view: StateView,
+  canDiscardNow: boolean,
+  language: TableLanguage = 'ja',
+): HTMLElement {
+  const isEnglish = language === 'en';
   const prompt = document.createElement('div');
   prompt.className = `turn-prompt${canDiscardNow ? ' is-my-turn' : ''}`;
 
@@ -3715,43 +4003,59 @@ function buildTurnPrompt(view: StateView, canDiscardNow: boolean): HTMLElement {
       (view.round.agariResults.length > 0 || view.round.ronWinners.length > 0);
     if (hasAgari) {
       const winType = view.round!.agariResults[0]?.winType;
-      prompt.textContent =
-        winType === 'tsumo' ? 'ツモ和了が発生しました' : 'ロン和了が発生しました';
+      prompt.textContent = isEnglish
+        ? winType === 'tsumo'
+          ? 'Tsumo win.'
+          : 'Ron win.'
+        : winType === 'tsumo' ? 'ツモ和了が発生しました' : 'ロン和了が発生しました';
     } else if (view.round?.abortiveDrawReason) {
-      prompt.textContent = `途中流局（${ABORTIVE_DRAW_META[view.round.abortiveDrawReason].title}）が発生しました`;
+      const abortive = formatAbortiveDrawForTable(view.round.abortiveDrawReason, language);
+      prompt.textContent = isEnglish
+        ? `Abortive draw: ${abortive.title}.`
+        : `途中流局（${abortive.title}）が発生しました`;
     } else {
-      prompt.textContent = '流局しました';
+      prompt.textContent = isEnglish ? 'Exhaustive draw.' : '流局しました';
     }
     return prompt;
   }
 
   if (view.phase === 'awaiting_responses' && view.myCallOptions !== null) {
-    prompt.textContent = '相手の打牌に対して鳴き・ロンを選択できます';
+    prompt.textContent = isEnglish
+      ? 'Choose a call or ron on the opponent’s discard.'
+      : '相手の打牌に対して鳴き・ロンを選択できます';
     return prompt;
   }
 
   if (canDiscardNow) {
     if (view.mySelfActions?.canTsumo) {
-      prompt.textContent =
-        'ツモ和了が可能です！「ツモ和了」を押すか、切る牌を選んでください';
+      prompt.textContent = isEnglish
+        ? 'Tsumo is available — press Tsumo or pick a tile to discard.'
+        : 'ツモ和了が可能です！「ツモ和了」を押すか、切る牌を選んでください';
     } else if (view.players.find((p) => p.playerId === view.viewerPlayerId)?.isRiichi) {
-      prompt.textContent = 'リーチ中です — ツモ牌のみ切れます';
+      prompt.textContent = isEnglish
+        ? 'In riichi — you can only discard the drawn tile.'
+        : 'リーチ中です — ツモ牌のみ切れます';
     } else if (view.kuikaeForbiddenKinds.length > 0) {
-      prompt.textContent =
-        'あなたの手番です — 切る牌を選んでください（喰い替え禁止牌は選択不可）';
+      prompt.textContent = isEnglish
+        ? 'Your turn — pick a tile to discard (kuikae-forbidden tiles are disabled).'
+        : 'あなたの手番です — 切る牌を選んでください（喰い替え禁止牌は選択不可）';
     } else {
-      prompt.textContent = 'あなたの手番です — 切る牌をタップしてください';
+      prompt.textContent = isEnglish
+        ? 'Your turn — tap a tile to discard.'
+        : 'あなたの手番です — 切る牌をタップしてください';
     }
     return prompt;
   }
 
   const current = view.players.find((p) => p.isCurrentTurn);
   if (current?.playerId === view.viewerPlayerId) {
-    prompt.textContent = '待機中...';
+    prompt.textContent = isEnglish ? 'Waiting…' : '待機中...';
   } else if (current) {
-    prompt.textContent = `${current.name} の打牌を待っています...`;
+    prompt.textContent = isEnglish
+      ? `Waiting for ${current.name}'s discard…`
+      : `${current.name} の打牌を待っています...`;
   } else {
-    prompt.textContent = '待機中...';
+    prompt.textContent = isEnglish ? 'Waiting…' : '待機中...';
   }
   return prompt;
 }
@@ -3768,7 +4072,9 @@ function updateTenpaiGuideElement(
   guideEl: HTMLElement,
   view: StateView,
   selectedTileId: string | null,
+  language: TableLanguage = 'ja',
 ): void {
+  const isEnglish = language === 'en';
   const info = computeSelfTenpaiGuide(view, selectedTileId);
   guideEl.innerHTML = '';
   if (!info) {
@@ -3784,9 +4090,11 @@ function updateTenpaiGuideElement(
   const label = document.createElement('span');
   label.className = 'tenpai-guide-label';
   if (info.mode === 'discard_preview' && info.discardTile) {
-    label.textContent = `打 ${formatTileLabel(info.discardTile.kind)} で聴牌`;
+    label.textContent = isEnglish
+      ? `Discard ${formatTileForTable(info.discardTile.kind, language)} → tenpai`
+      : `打 ${formatTileForTable(info.discardTile.kind, language)} で聴牌`;
   } else {
-    label.textContent = '聴牌待ち';
+    label.textContent = isEnglish ? 'Tenpai waits' : '聴牌待ち';
   }
   guideEl.appendChild(label);
 
@@ -3805,7 +4113,7 @@ function updateTenpaiGuideElement(
     );
     const rem = document.createElement('span');
     rem.className = 'tenpai-guide-rem';
-    rem.textContent = `残${w.remainingCount}`;
+    rem.textContent = isEnglish ? `${w.remainingCount} left` : `残${w.remainingCount}`;
     item.appendChild(rem);
     waitsRow.appendChild(item);
   }
@@ -3813,13 +4121,15 @@ function updateTenpaiGuideElement(
 
   const totalBadge = document.createElement('span');
   totalBadge.className = 'tenpai-guide-total';
-  totalBadge.textContent = `計${info.totalRemainingCount}枚`;
+  totalBadge.textContent = isEnglish
+    ? `${info.totalRemainingCount} total`
+    : `計${info.totalRemainingCount}枚`;
   guideEl.appendChild(totalBadge);
 
   if (info.hasFuritenWait) {
     const furitenBadge = document.createElement('span');
     furitenBadge.className = 'tenpai-guide-furiten';
-    furitenBadge.textContent = 'フリテン';
+    furitenBadge.textContent = isEnglish ? 'Furiten' : 'フリテン';
     guideEl.appendChild(furitenBadge);
   }
 }
@@ -3833,6 +4143,7 @@ function renderSelfSeat(
   newlyMeldedIndices?: Set<number>,
   newlyAddedKita = false,
 ): SelfSeatController {
+  const language = uiState.language ?? 'ja';
   const isMyTurn = view.phase === 'playing' && player.isCurrentTurn;
   const canDiscardNow =
     isMyTurn && (view.myDrawnTile !== null || view.myHand.length % 3 === 2);
@@ -3851,6 +4162,7 @@ function renderSelfSeat(
       rank,
       canDiscardNow,
       uiState.chatBubbles?.[player.playerId],
+      language,
     ),
   );
 
@@ -3874,7 +4186,7 @@ function renderSelfSeat(
   const hasCallOptions =
     view.phase === 'awaiting_responses' && view.myCallOptions !== null;
   actionDock.className = `self-action-dock${hasCallOptions ? ' has-call-options' : ''}`;
-  actionDock.appendChild(buildTurnPrompt(view, canDiscardNow));
+  actionDock.appendChild(buildTurnPrompt(view, canDiscardNow, language));
 
   let sceneRef: Mahjong3DScene | null = null;
   const handArea = document.createElement('div');
@@ -3898,7 +4210,12 @@ function renderSelfSeat(
     sceneRef?.setCallPreviewTileIds(ids);
   };
 
-  const callBar = renderCallResponseBar(view, handlers, setCallPreviewTiles);
+  const callBar = renderCallResponseBar(
+    view,
+    handlers,
+    setCallPreviewTiles,
+    uiState.language ?? 'ja',
+  );
   if (callBar) {
     actionDock.appendChild(callBar);
   }
@@ -3933,7 +4250,7 @@ function renderSelfSeat(
   const doraKinds = getActiveDoraSet(view);
   const callCandidateIds = collectCallCandidateTileIds(view);
   const initialSelectedId = canDiscardNow ? (uiState.selectedTileId ?? null) : null;
-  updateTenpaiGuideElement(tenpaiGuideEl, view, initialSelectedId);
+  updateTenpaiGuideElement(tenpaiGuideEl, view, initialSelectedId, language);
 
   const tapHandlers = new Map<string, () => void>();
 
@@ -3944,7 +4261,7 @@ function renderSelfSeat(
       btn.classList.toggle('mj-tile-selected', isSelected);
       btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
     }
-    updateTenpaiGuideElement(tenpaiGuideEl, view, nextId);
+    updateTenpaiGuideElement(tenpaiGuideEl, view, nextId, language);
     sceneRef?.setSelectedTileId(nextId);
     handlers.onSelectTile?.(nextId);
   };
@@ -3977,7 +4294,7 @@ function renderSelfSeat(
           dora: doraKinds.has(tile.kind),
           disabledReason: isCandidate
             ? undefined
-            : 'この牌を切っても聴牌にならないためリーチできません',
+            : (language === 'en' ? 'Discarding this tile does not reach tenpai — riichi unavailable' : 'この牌を切っても聴牌にならないためリーチできません'),
           onClick: onTap,
         }),
       );
@@ -3995,9 +4312,9 @@ function renderSelfSeat(
         disabled: canDiscardNow && blocked,
         dora: doraKinds.has(tile.kind),
         disabledReason: lockedByRiichi
-          ? 'リーチ後は手牌を入れ替えられません'
+          ? (language === 'en' ? 'Hand is locked after riichi' : 'リーチ後は手牌を入れ替えられません')
           : blockedByKuikae
-            ? '喰い替え禁止のため切れません'
+            ? (language === 'en' ? 'Kuikae-forbidden tile' : '喰い替え禁止のため切れません')
             : undefined,
         onClick: onTap,
       });
@@ -4026,7 +4343,7 @@ function renderSelfSeat(
         dora: doraKinds.has(drawn.kind),
         disabledReason: isCandidate
           ? undefined
-          : 'この牌を切っても聴牌にならないためリーチできません',
+          : (language === 'en' ? 'Discarding this tile does not reach tenpai — riichi unavailable' : 'この牌を切っても聴牌にならないためリーチできません'),
         onClick: onTap,
       });
       drawnEl.classList.add('mj-tile-drawn');
@@ -4042,7 +4359,7 @@ function renderSelfSeat(
         selected: canTap && initialSelectedId === drawn.id,
         disabled: canDiscardNow && blocked,
         dora: doraKinds.has(drawn.kind),
-        disabledReason: blocked ? '喰い替え禁止のため切れません' : undefined,
+        disabledReason: blocked ? (language === 'en' ? 'Kuikae-forbidden tile' : '喰い替え禁止のため切れません') : undefined,
         onClick: onTap,
       });
       drawnEl.classList.add('mj-tile-drawn');
@@ -4061,6 +4378,7 @@ function renderSelfSeat(
     newlyMeldedIndices,
     newlyAddedKita,
     doraKinds,
+    language,
   );
   if (meldsEl) {
     meldsSlot.appendChild(meldsEl);
@@ -4100,6 +4418,7 @@ function renderSpectatedBottomSeat(
   newlyMeldedIndices?: Set<number>,
   newlyAddedKita = false,
   chatBubble?: SeatChatBubble,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
   const doraKinds = getActiveDoraSet(view);
   const box = document.createElement('div');
@@ -4109,7 +4428,7 @@ function renderSpectatedBottomSeat(
   box.dataset.seat = 'self';
 
   box.appendChild(
-    renderSeatHeader(player, false, false, rank, false, chatBubble),
+    renderSeatHeader(player, false, false, rank, false, chatBubble, language),
   );
 
   const controls = document.createElement('div');
@@ -4126,6 +4445,7 @@ function renderSpectatedBottomSeat(
     newlyMeldedIndices,
     newlyAddedKita,
     doraKinds,
+    language,
   );
   if (meldsEl) {
     meldsSlot.appendChild(meldsEl);
@@ -4160,14 +4480,22 @@ function renderSpectatorHud(
   view: StateView,
   activeSeatIndex: number,
   handlers: TableHandlers,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
+  const isEnglish = language === 'en';
   const hud = document.createElement('div');
   hud.className = 'spectator-hud';
 
   const badge = document.createElement('span');
   badge.className = 'spectator-badge';
   const specCount = (view.spectators ?? []).filter((s) => s.connected).length;
-  badge.textContent = specCount > 1 ? `観戦中 (${specCount}人)` : '観戦中';
+  badge.textContent = isEnglish
+    ? specCount > 1
+      ? `Watching (${specCount})`
+      : 'Watching'
+    : specCount > 1
+      ? `観戦中 (${specCount}人)`
+      : '観戦中';
   hud.appendChild(badge);
 
   const switchRow = document.createElement('div');
@@ -4179,9 +4507,11 @@ function renderSpectatorHud(
     btn.className = `spectator-seat-btn${
       p.seatIndex === activeSeatIndex ? ' is-active' : ''
     }`;
-    const windLabel = p.seatWind ? `${windToJa(p.seatWind)}:` : '';
+    const windLabel = p.seatWind
+      ? `${formatWindShortForTable(p.seatWind, language)}:`
+      : '';
     btn.textContent = `${windLabel}${p.name}`;
-    btn.title = `${p.name} の視点に切り替え`;
+    btn.title = isEnglish ? `Switch view to ${p.name}` : `${p.name} の視点に切り替え`;
     btn.addEventListener('click', () => {
       handlers.onChangePerspective?.(p.seatIndex);
     });
@@ -4196,7 +4526,9 @@ function buildScoreTable(
   ranked = false,
   roundScoreDeltas?: Record<string, number>,
   initialDealerIndex = 0,
+  language: TableLanguage = 'ja',
 ): HTMLElement {
+  const isEnglish = language === 'en';
   const list = ranked ? rankPlayersByScore(players, initialDealerIndex) : players;
 
   const hasRoundDelta =
@@ -4205,7 +4537,10 @@ function buildScoreTable(
   const table = document.createElement('table');
   table.className = 'score-table';
   const thead = document.createElement('thead');
-  thead.innerHTML = `<tr>${ranked ? '<th>順位</th>' : ''}<th>プレイヤー</th>${hasRoundDelta ? '<th class="num">今局増減</th>' : ''}<th class="num">持ち点</th></tr>`;
+  const t = isEnglish
+    ? { rank: 'Rank', player: 'Player', delta: 'Round Δ', score: 'Score' }
+    : { rank: '順位', player: 'プレイヤー', delta: '今局増減', score: '持ち点' };
+  thead.innerHTML = `<tr>${ranked ? `<th>${t.rank}</th>` : ''}<th>${t.player}</th>${hasRoundDelta ? `<th class="num">${t.delta}</th>` : ''}<th class="num">${t.score}</th></tr>`;
   table.appendChild(thead);
 
   const tbody = document.createElement('tbody');
@@ -4213,7 +4548,7 @@ function buildScoreTable(
     const tr = document.createElement('tr');
     if (ranked) {
       const rankTd = document.createElement('td');
-      rankTd.textContent = `${idx + 1}位`;
+      rankTd.textContent = formatRankForTable(idx + 1, language);
       tr.appendChild(rankTd);
     }
     const nameTd = document.createElement('td');
@@ -4235,7 +4570,7 @@ function buildScoreTable(
 
     const scoreTd = document.createElement('td');
     scoreTd.className = 'num';
-    scoreTd.textContent = `${p.score.toLocaleString()}点`;
+    scoreTd.textContent = formatMahjongPoints(p.score, language);
     tr.appendChild(scoreTd);
     tbody.appendChild(tr);
   });
@@ -4274,7 +4609,9 @@ function renderFinishedScreen(
   container: HTMLElement,
   view: StateView,
   handlers: TableHandlers,
+  language: TableLanguage = 'ja',
 ): void {
+  const isEnglish = language === 'en';
   const rules = deriveRules(view.ruleConfig);
   const panel = document.createElement('div');
   panel.className = 'overlay-panel finished-panel';
@@ -4284,8 +4621,11 @@ function renderFinishedScreen(
   title.style.margin = '0';
   title.style.color = 'var(--accent-gold)';
   const lengthJa = view.ruleConfig.gameLength === 'tonpuu' ? '東風戦' : '半荘戦';
+  const lengthEn = view.ruleConfig.gameLength === 'tonpuu' ? 'Tonpuu' : 'Hanchan';
   const hasTobi = view.players.some((p) => p.score < 0);
-  title.textContent = `終局 — ${view.ruleConfig.playerCount}人 ${lengthJa} 最終結果${hasTobi ? '（トビ終了）' : ''}`;
+  title.textContent = isEnglish
+    ? `Final results — ${view.ruleConfig.playerCount}-player ${lengthEn}${hasTobi ? ' (busted)' : ''}`
+    : `終局 — ${view.ruleConfig.playerCount}人 ${lengthJa} 最終結果${hasTobi ? '（トビ終了）' : ''}`;
 
   const rankedPlayers = rankPlayersByScore(
     view.players,
@@ -4301,23 +4641,26 @@ function renderFinishedScreen(
 
     const rankEl = document.createElement('div');
     rankEl.className = `finished-rank-badge rank-${rank}`;
-    rankEl.textContent = `${rank}位`;
+    rankEl.textContent = formatRankForTable(rank, language);
 
-    const avatar = createSeatAvatar(p, isSelf);
+    const avatar = createSeatAvatar(p, isSelf, language);
 
     const info = document.createElement('div');
     info.className = 'finished-podium-info';
     const nameEl = document.createElement('div');
     nameEl.className = 'finished-podium-name';
-    nameEl.textContent = isSelf ? `${p.name}（あなた）` : p.name;
+    nameEl.textContent = isSelf ? (isEnglish ? `${p.name} (You)` : `${p.name}（あなた）`) : p.name;
 
     const delta = p.score - rules.initialPoints;
     const deltaEl = document.createElement('div');
     deltaEl.className = `finished-podium-delta ${
       delta > 0 ? 'delta-pos' : delta < 0 ? 'delta-neg' : 'delta-even'
     }`;
-    deltaEl.textContent =
-      delta > 0
+    deltaEl.textContent = isEnglish
+      ? delta === 0
+        ? 'Same as start'
+        : `${delta > 0 ? '+' : ''}${formatMahjongPoints(delta, language)} vs start`
+      : delta > 0
         ? `開始比 +${delta.toLocaleString()}点`
         : delta < 0
           ? `開始比 ${delta.toLocaleString()}点`
@@ -4327,7 +4670,7 @@ function renderFinishedScreen(
 
     const scoreEl = document.createElement('div');
     scoreEl.className = 'finished-podium-score';
-    scoreEl.textContent = `${p.score.toLocaleString()}点`;
+    scoreEl.textContent = formatMahjongPoints(p.score, language);
 
     card.append(rankEl, avatar, info, scoreEl);
     podium.appendChild(card);
@@ -4338,6 +4681,7 @@ function renderFinishedScreen(
     true,
     undefined,
     view.initialDealerIndex,
+    language,
   );
   panel.append(title, podium, table);
 
@@ -4347,7 +4691,9 @@ function renderFinishedScreen(
     );
     const awardNote = document.createElement('div');
     awardNote.className = 'kyotaku-award-note';
-    awardNote.textContent = `終局時残供託加算: ${awardPlayer?.name ?? view.finalKyotakuAward.playerId} に +${view.finalKyotakuAward.points.toLocaleString()}点 を加算しました（同点時は起家に近い席が上位）。`;
+    awardNote.textContent = isEnglish
+      ? `Riichi sticks left at the end: +${formatMahjongPoints(view.finalKyotakuAward.points, language)} to ${awardPlayer?.name ?? view.finalKyotakuAward.playerId} (ties go to the seat closest to the starting dealer).`
+      : `終局時残供託加算: ${awardPlayer?.name ?? view.finalKyotakuAward.playerId} に +${view.finalKyotakuAward.points.toLocaleString()}点 を加算しました（同点時は起家に近い席が上位）。`;
     panel.appendChild(awardNote);
   }
 
@@ -4355,7 +4701,9 @@ function renderFinishedScreen(
     const rules = deriveRules(view.ruleConfig);
     const leftover = document.createElement('div');
     leftover.className = 'hub-sub';
-    leftover.textContent = `場に残った供託リーチ棒: ${view.kyotakuCount}本（${(view.kyotakuCount * rules.riichiStickPoints).toLocaleString()}点）`;
+    leftover.textContent = isEnglish
+      ? `Riichi sticks left on the table: ${view.kyotakuCount} (${formatMahjongPoints(view.kyotakuCount * rules.riichiStickPoints, language)})`
+      : `場に残った供託リーチ棒: ${view.kyotakuCount}本（${(view.kyotakuCount * rules.riichiStickPoints).toLocaleString()}点）`;
     panel.appendChild(leftover);
   }
 
@@ -4370,7 +4718,7 @@ function renderFinishedScreen(
     const replayBtn = document.createElement('button');
     replayBtn.type = 'button';
     replayBtn.className = 'btn btn-primary';
-    replayBtn.textContent = '同じメンバーでロビーに戻る';
+    replayBtn.textContent = isEnglish ? 'Back to lobby with same members' : '同じメンバーでロビーに戻る';
     replayBtn.addEventListener('click', handlers.onResetToLobby);
     btnRow.appendChild(replayBtn);
   }
@@ -4379,8 +4727,13 @@ function renderFinishedScreen(
   backBtn.type = 'button';
   backBtn.className =
     isHost && handlers.onResetToLobby ? 'btn btn-secondary' : 'btn btn-primary';
-  backBtn.textContent =
-    isHost && handlers.onResetToLobby ? 'トップに戻る（退室）' : 'ロビーに戻る';
+  backBtn.textContent = isEnglish
+    ? isHost && handlers.onResetToLobby
+      ? 'Back to top (leave room)'
+      : 'Back to lobby'
+    : isHost && handlers.onResetToLobby
+      ? 'トップに戻る（退室）'
+      : 'ロビーに戻る';
   backBtn.addEventListener('click', handlers.onReturnToLobby);
   btnRow.appendChild(backBtn);
 

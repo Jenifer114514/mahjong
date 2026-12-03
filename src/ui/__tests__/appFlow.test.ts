@@ -96,6 +96,9 @@ describe('アプリ起動とローカルCPU対局', () => {
     const root = document.getElementById('app') as HTMLElement;
     expect(root.querySelector('.app-shell')).not.toBeNull();
     expect(root.querySelector('.app-title')?.textContent).toBe('PeerJS 対戦リーチ麻雀');
+    expect(root.querySelector('.zaka-start-screen')).toBeNull();
+    expect(root.querySelector('.zaka-status-banner')).toBeNull();
+    expect(root.querySelector('.zaka-invalid-warning')).toBeNull();
     expect(root.textContent).toContain('部屋を作る');
     expect(root.textContent).not.toContain('部屋を作る（ホスト）');
     expect(root.textContent).toContain('いますぐCPUと対局');

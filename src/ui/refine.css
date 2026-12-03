@@ -1058,13 +1058,24 @@
 }
 
 /* 3D モード時の 4 家ネームプレート（あらゆる画面サイズで 3D 卓・立牌の余白に整列） */
+/* WebGL2 キャンバス上での多層 backdrop-filter はモバイル Safari/Chrome で GPU 負荷・VRAM 消費を増大させるため軽量な半透明へ切り替える */
+.table-felt.is-3d-table .seat-header,
+.table-felt.is-3d-table .dora-panel-box,
+.table-felt.is-3d-table .table-chrome-btn,
+.table-felt.is-3d-table .call-action-bar,
+.table-felt.is-3d-table .self-action-bar,
+.table-felt.is-3d-table .tenpai-wait-guide {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 .table-felt.is-3d-table .seat-header {
   position: absolute;
   z-index: 7;
   margin: 0 !important;
   pointer-events: none;
+  background: rgba(8, 16, 32, 0.9);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.52);
-  backdrop-filter: blur(8px);
 }
 
 .table-felt.is-3d-table .dora-panel {

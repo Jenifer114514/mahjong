@@ -36,11 +36,15 @@ function getAudioContextConstructor(): AudioContextCtor | null {
   return win.AudioContext ?? win.webkitAudioContext ?? null;
 }
 
+const MAX_ACTIVE_VOICES = 24;
+const MAX_SCHEDULED_TIMERS = 64;
+
 class MahjongSoundEngine {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private enabled = loadSoundEnabledPreference();
   private scheduledTimers = new Set<ReturnType<typeof setTimeout>>();
+  private activeVoiceEndTimes: number[] = [];
 
   isEnabled(): boolean {
     return this.enabled;
@@ -61,6 +65,23 @@ class MahjongSoundEngine {
       clearTimeout(id);
     }
     this.scheduledTimers.clear();
+    this.activeVoiceEndTimes.length = 0;
+  }
+
+  /** AudioContext とキャッシュ済みバッファを解放して初期化する（テスト・全面リセット用） */
+  disposeContext(): void {
+    this.cancelScheduled();
+    if (this.ctx) {
+      try {
+        if (typeof this.ctx.close === 'function' && this.ctx.state !== 'closed') {
+          void this.ctx.close().catch(() => {});
+        }
+      } catch {
+        // ignore close error
+      }
+      this.ctx = null;
+      this.noiseBuffer = null;
+    }
   }
 
   /** ユーザー操作時に呼び出し、ブラウザの再生ロックを解除する */
@@ -74,7 +95,14 @@ class MahjongSoundEngine {
   }
 
   private ensureContext(): AudioContext | null {
-    if (this.ctx) return this.ctx;
+    if (this.ctx) {
+      if (this.ctx.state === 'closed') {
+        this.ctx = null;
+        this.noiseBuffer = null;
+      } else {
+        return this.ctx;
+      }
+    }
     const Ctor = getAudioContextConstructor();
     if (!Ctor) return null;
     try {
@@ -101,26 +129,52 @@ class MahjongSoundEngine {
     }
   }
 
+  private canAcquireVoice(ctx: AudioContext, endTime: number): boolean {
+    const now = ctx.currentTime;
+    // すでに終了時刻を過ぎたボイススロットを掃除
+    let write = 0;
+    for (let i = 0; i < this.activeVoiceEndTimes.length; i++) {
+      const t = this.activeVoiceEndTimes[i]!;
+      if (t > now) {
+        this.activeVoiceEndTimes[write++] = t;
+      }
+    }
+    this.activeVoiceEndTimes.length = write;
+    if (write >= MAX_ACTIVE_VOICES) return false;
+    this.activeVoiceEndTimes.push(endTime);
+    return true;
+  }
+
   private runWithDelay(delayMs: number, fn: (ctx: AudioContext) => void): void {
     if (!this.enabled) return;
-    if (delayMs <= 0) {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    const executeIfReady = () => {
+      if (!this.enabled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       const ctx = this.ensureContext();
       if (!ctx) return;
       if (ctx.state === 'suspended') {
+        // suspended のままノードを繋ぐと currentTime が進まず AudioNode が永久リークするため生成しない
         void ctx.resume().catch(() => {});
+        return;
       }
+      if (ctx.state !== 'running') return;
       fn(ctx);
+    };
+    if (delayMs <= 0) {
+      executeIfReady();
+      return;
+    }
+    if (this.scheduledTimers.size >= MAX_SCHEDULED_TIMERS) {
       return;
     }
     const timer = setTimeout(() => {
       this.scheduledTimers.delete(timer);
-      if (!this.enabled) return;
-      const ctx = this.ensureContext();
-      if (!ctx) return;
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
-      }
-      fn(ctx);
+      executeIfReady();
     }, delayMs);
     this.scheduledTimers.add(timer);
   }
@@ -137,6 +191,8 @@ class MahjongSoundEngine {
     },
   ): void {
     const now = ctx.currentTime + (options.startOffset ?? 0);
+    const stopAt = now + options.duration + 0.02;
+    if (!this.canAcquireVoice(ctx, stopAt + 0.01)) return;
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = options.type ?? 'triangle';
@@ -152,8 +208,16 @@ class MahjongSoundEngine {
     g.gain.exponentialRampToValueAtTime(0.0001, now + options.duration);
     osc.connect(g);
     g.connect(ctx.destination);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        g.disconnect();
+      } catch {
+        // ignore disconnect error
+      }
+    };
     osc.start(now);
-    osc.stop(now + options.duration + 0.02);
+    osc.stop(stopAt);
   }
 
   private playNoiseBurst(
@@ -170,6 +234,8 @@ class MahjongSoundEngine {
     const buffer = this.getNoiseBuffer(ctx);
     if (!buffer) return;
     const now = ctx.currentTime + (options.startOffset ?? 0);
+    const stopAt = now + options.duration + 0.01;
+    if (!this.canAcquireVoice(ctx, stopAt + 0.01)) return;
     const src = ctx.createBufferSource();
     src.buffer = buffer;
 
@@ -187,8 +253,17 @@ class MahjongSoundEngine {
     src.connect(filter);
     filter.connect(g);
     g.connect(ctx.destination);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        filter.disconnect();
+        g.disconnect();
+      } catch {
+        // ignore disconnect error
+      }
+    };
     src.start(now);
-    src.stop(now + options.duration + 0.01);
+    src.stop(stopAt);
   }
 
   /** 牌をタップして選択したときの軽いクリック音 */
