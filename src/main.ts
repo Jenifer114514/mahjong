@@ -577,7 +577,9 @@ class MahjongApp {
   }
 
   private promoteToHostFromSnapshot(snapshot: HostSnapshotPayload): void {
+    const prev = this.activeSession;
     this.activeSession = null;
+    prev?.session.destroy();
     this.busy = false;
     this.errorBanner = null;
     const hostName =
@@ -610,7 +612,9 @@ class MahjongApp {
   }
 
   private promoteToHostFromCheckpoint(params: PromoteFromCheckpointParams): void {
+    const prev = this.activeSession;
     this.activeSession = null;
+    prev?.session.destroy();
     this.busy = false;
     this.errorBanner = null;
     const hostName =
@@ -1142,6 +1146,7 @@ class MahjongApp {
       this.stopAutoTsumogiriTimer();
       this.stopAutoAssistTimer();
       this.stopCountdownTicker();
+      soundEngine.cancelScheduled();
       this.leaveConfirmPending = false;
       this.settingsOpen = false;
       this.cheatOpen = false;
@@ -1225,6 +1230,9 @@ class MahjongApp {
 
   private buildActiveChatBubbles(): Record<string, SeatChatBubble> | undefined {
     if (this.chatBubbles.size === 0) return undefined;
+    if (this.animatedBubbleIds.size > 200) {
+      this.animatedBubbleIds.clear();
+    }
     const record: Record<string, SeatChatBubble> = {};
     for (const [senderId, entry] of this.chatBubbles.entries()) {
       const animate = !this.animatedBubbleIds.has(entry.message.id);

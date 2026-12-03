@@ -90,7 +90,11 @@ const peerClassHolder = vi.hoisted(() => {
       });
       return clientConn;
     }
-    reconnect() {}
+    reconnect() {
+      if (!this.destroyed) {
+        this.disconnected = false;
+      }
+    }
     destroy() {
       if (this.destroyed) return;
       this.destroyed = true;
@@ -699,6 +703,99 @@ describe('HostSession / ClientSession: 観戦・再接続・ホスト引き継�
 
     demotedClient.destroy();
     (promotedHost as InstanceType<typeof HostSession> | null)?.destroy();
+    host.destroy();
+  });
+
+  it('対局中のシグナリングWS一時切断・エラーでも P2P DataChannel を維持してエラー落ちせず復帰し、ゾンビ回線は PING/PONG で自動再接続する', async () => {
+    peerClassHolder.FakePeer.registry.clear();
+    peerClassHolder.FakePeer.seq = 0;
+
+    const hostStatuses: string[] = [];
+    const clientStatuses: string[] = [];
+    let hostView: StateView | null = null;
+    let clientView: StateView | null = null;
+
+    const host = new HostSession(
+      'ホスト',
+      { playerCount: 3, gameLength: 'tonpuu' },
+      {
+        onViewChange: (v) => {
+          hostView = v;
+        },
+        onStatusChange: (s) => {
+          hostStatuses.push(s);
+        },
+        onError: () => {},
+      },
+      { cpuCount: 1, cpuDelayMs: 0, cpuScheduler: () => {} },
+    );
+    host.start();
+    await flush(30);
+
+    const client = new ClientSession(
+      host.getRoomCode(),
+      '参加者1',
+      {
+        onViewChange: (v) => {
+          clientView = v;
+        },
+        onStatusChange: (s) => {
+          clientStatuses.push(s);
+        },
+        onError: () => {},
+      },
+      {
+        heartbeatIntervalMs: 80,
+        migrateDelayMs: 50,
+      },
+    );
+    client.connect();
+    await flush(50);
+
+    expect(host.startGame()).toBe(true);
+    await flush(30);
+    expect((hostView as StateView | null)?.phase).toBe('playing');
+    expect((clientView as StateView | null)?.phase).toBe('playing');
+
+    // 1. 対局中の PeerJS シグナリング WS 一時エラー & 切断でゲームがエラー落ちしないこと
+    const hostPeer = Array.from(peerClassHolder.FakePeer.registry.values()).find(
+      (p) => p.id.startsWith('arena-mj-'),
+    )!;
+    const clientPeer = Array.from(peerClassHolder.FakePeer.registry.values()).find(
+      (p) => p !== hostPeer,
+    )!;
+    hostStatuses.length = 0;
+    clientStatuses.length = 0;
+
+    hostPeer.emit('error', { type: 'network', message: 'signaling hiccup' });
+    clientPeer.emit('error', { type: 'socket-error', message: 'ws hiccup' });
+    expect(hostStatuses).not.toContain('error');
+    expect(clientStatuses).not.toContain('error');
+
+    // 複数回のシグナリング切断が起きても P2P DataChannel 生存中は error へ落とさず復旧できること
+    for (let i = 0; i < 6; i++) {
+      hostPeer.disconnected = true;
+      hostPeer.emit('disconnected');
+    }
+    expect(hostStatuses).not.toContain('error');
+
+    // 2. PING -> PONG 応答で serverSupportsPong が有効化された後、ホストが無応答（ゾンビ化）すると自動再接続リカバリに入ること
+    await flush(120); // PING/PONG 1往復待つ
+    // クライアント側 DataChannel の send を無応答に差し替えてサイレント断（ゾンビ回線）を模擬する
+    const internalClient = client as unknown as {
+      conn: { send: (m: unknown) => void } | null;
+      lastServerActivityAt: number;
+    };
+    const origSend = internalClient.conn!.send.bind(internalClient.conn);
+    internalClient.conn!.send = () => {};
+    internalClient.lastServerActivityAt = Date.now() - 1000;
+
+    await flush(160);
+    // 無応答検知で 'connecting' (beginConnectionRecovery) が発火すること
+    expect(clientStatuses).toContain('connecting');
+    void origSend;
+
+    client.destroy();
     host.destroy();
   });
 });

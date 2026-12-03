@@ -160,6 +160,7 @@ const DEFAULT_TABLE_UI_STATE: TableUiState = {
 
 const table3dScenes = new WeakMap<HTMLElement, Mahjong3DScene>();
 const table3dContainers = new Set<HTMLElement>();
+const table3dDisabledContainers = new WeakSet<HTMLElement>();
 const feltVoidClickCallbacks = new WeakMap<HTMLElement, () => void>();
 
 /** コンテナに紐づく 3D 卓カメラ視点を標準位置へリセットする */
@@ -181,6 +182,7 @@ function cleanupDetached3dScenes(activeContainer: HTMLElement): void {
 export function destroyTable3DScene(container: HTMLElement): void {
   clearRonCutinState(container);
   table3dContainers.delete(container);
+  table3dDisabledContainers.delete(container);
   const existing = table3dScenes.get(container);
   if (existing) {
     existing.destroy();
@@ -1215,7 +1217,8 @@ export function renderGameTable(
   }
 
   // 3D WebGL2 麻雀卓の取得・再利用（DOM を切り離さずに維持してチラつき・コンテキストリークを防止）
-  const want3d = uiState.enable3dTable !== false;
+  const want3d =
+    uiState.enable3dTable !== false && !table3dDisabledContainers.has(container);
   let scene3d: Mahjong3DScene | null = null;
   if (want3d) {
     scene3d = table3dScenes.get(container) ?? null;
@@ -1505,6 +1508,16 @@ export function renderGameTable(
     scene3d.setCallbacks({
       onClickHandTile: (tileId) => selfSeatController?.tapTileById(tileId),
       onClickTableVoid: () => selfSeatController?.clearSelection(),
+      onContextLostPermanent: () => {
+        destroyTable3DScene(container);
+        table3dDisabledContainers.add(container);
+        if (container.isConnected) {
+          renderGameTable(container, view, handlers, {
+            ...uiState,
+            enable3dTable: false,
+          });
+        }
+      },
     });
   } else {
     felt.classList.remove('is-3d-table');

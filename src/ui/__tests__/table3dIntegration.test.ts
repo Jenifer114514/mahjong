@@ -110,6 +110,7 @@ interface DrawnTileRecord {
 interface MockGlTracker {
   drawCalls: number;
   texUploads: number;
+  texSubUploads?: number;
   shaderCompiles: number;
   loseContextCount: number;
   tileVerts: number[] | null;
@@ -209,6 +210,23 @@ function createFakeWebGL2Context(tracker: MockGlTracker): WebGL2RenderingContext
       source?: { width?: number; height?: number },
     ) => {
       tracker.texUploads++;
+      if (source && typeof source.width === 'number' && typeof source.height === 'number') {
+        tracker.uploadedCanvasSizes?.push({
+          width: source.width,
+          height: source.height,
+        });
+      }
+    },
+    texSubImage2D: (
+      _target: number,
+      _level: number,
+      _xoffset: number,
+      _yoffset: number,
+      _format: number,
+      _type: number,
+      source?: { width?: number; height?: number },
+    ) => {
+      tracker.texSubUploads = (tracker.texSubUploads ?? 0) + 1;
       if (source && typeof source.width === 'number' && typeof source.height === 'number') {
         tracker.uploadedCanvasSizes?.push({
           width: source.width,
@@ -1325,6 +1343,126 @@ describe('3D麻雀卓とフォールバック統合', () => {
 
     chiBtn.dispatchEvent(new Event('mouseleave'));
     rafCallback!(performance.now() + 60);
+
+    container.remove();
+  });
+
+  it('同一状態での再描画でコンソールテクスチャを再確保・再送信せず、変化時のみ texSubImage2D を使い、3回連続コンテキスト喪失で 2D 卓へ自動フォールバックする', () => {
+    const tracker: MockGlTracker = {
+      drawCalls: 0,
+      texUploads: 0,
+      texSubUploads: 0,
+      shaderCompiles: 0,
+      loseContextCount: 0,
+      tileVerts: null,
+      tileIndices: null,
+      drawnTiles: [],
+      uploadedCanvasSizes: [],
+    };
+    const gl = createFakeWebGL2Context(tracker);
+    const ctx2d = createFake2dContext();
+    let nowMs = 10_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    let rafCallback: FrameRequestCallback | null = null;
+
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallback = cb;
+      return 1;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      function (this: HTMLCanvasElement, kind: string) {
+        if (kind === 'webgl2') return gl;
+        if (kind === '2d') return ctx2d;
+        return null;
+      } as unknown as HTMLCanvasElement['getContext'],
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      width: 1280,
+      height: 720,
+      top: 0,
+      left: 0,
+      right: 1280,
+      bottom: 720,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    containers.push(container);
+
+    const handlers = makeHandlers();
+    const view = makeView(4, 7777);
+    renderGameTable(container, view, handlers, {
+      riichiSelectingMode: false,
+      autoTsumogiriEnabled: true,
+      enable3dTable: true,
+      cameraPreset: 'standard',
+    });
+    rafCallback!(nowMs);
+
+    const uploadsAfterFirstFrame = tracker.texUploads;
+    const subUploadsAfterFirstFrame = tracker.texSubUploads ?? 0;
+
+    // 1. 同一手番・同一点数・同一残枚数での再描画（牌選択変更など）5回では texImage2D も texSubImage2D も発生しない
+    for (let i = 0; i < 5; i++) {
+      nowMs += 16;
+      renderGameTable(container, view, handlers, {
+        riichiSelectingMode: i % 2 === 1,
+        autoTsumogiriEnabled: true,
+        selectedTileId: i % 2 === 0 ? view.myHand[0]?.id ?? null : null,
+        enable3dTable: true,
+        cameraPreset: 'standard',
+      });
+      rafCallback!(nowMs);
+    }
+    expect(tracker.texUploads).toBe(uploadsAfterFirstFrame);
+    expect(tracker.texSubUploads).toBe(subUploadsAfterFirstFrame);
+
+    // 2. 残り牌が減ると texImage2D ではなく texSubImage2D で 1024x1024 を再確保なしで更新する
+    nowMs += 200;
+    view.round!.remainingWallCount -= 1;
+    renderGameTable(container, view, handlers, {
+      riichiSelectingMode: false,
+      autoTsumogiriEnabled: true,
+      enable3dTable: true,
+      cameraPreset: 'standard',
+    });
+    rafCallback!(nowMs);
+    expect(tracker.texUploads).toBe(uploadsAfterFirstFrame);
+    expect(tracker.texSubUploads).toBe(subUploadsAfterFirstFrame + 1);
+
+    // 3. round_end になり過渡アニメ終了後の完全静止状態では idle rAF で GPU 描画を停止する
+    nowMs += 500;
+    const roundEndView: StateView = {
+      ...view,
+      phase: 'round_end',
+    };
+    renderGameTable(container, roundEndView, handlers, {
+      riichiSelectingMode: false,
+      autoTsumogiriEnabled: true,
+      enable3dTable: true,
+      cameraPreset: 'standard',
+    });
+    rafCallback!(nowMs);
+    const drawsAfterRoundEndSync = tracker.drawCalls;
+    nowMs += 200;
+    rafCallback!(nowMs);
+    nowMs += 200;
+    rafCallback!(nowMs);
+    expect(tracker.drawCalls).toBe(drawsAfterRoundEndSync);
+
+    // 4. 3回連続の webglcontextlost でクラッシュせず 2D 卓へ自動フォールバックする
+    const canvas = container.querySelector<HTMLCanvasElement>('.table-3d-canvas')!;
+    for (let k = 0; k < 3; k++) {
+      const ev = new Event('webglcontextlost', { cancelable: true });
+      canvas.dispatchEvent(ev);
+    }
+    expect(container.querySelector('.table-felt')!.classList.contains('is-3d-table')).toBe(false);
+    expect(container.querySelector('.table-3d-canvas')).toBeNull();
+    expect(container.querySelectorAll('.seat-self .hand-area .mj-tile').length).toBeGreaterThan(0);
 
     container.remove();
   });
