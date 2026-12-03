@@ -1,4 +1,32 @@
 import './ui/styles.css';
+import './ui/zaka.css';
+import type {
+  ZakaBridgeApi,
+  ZakaFinishInput,
+  ZakaLanguage,
+  ZakaResultStatus,
+  ZakaSeatCode,
+  ZakaTicket,
+} from './types/zakaBridge';
+import {
+  buildZakaReturnUrl,
+  getZakaEndResultDelayMs,
+  getZakaLanguage,
+  isSupportedZakaTicket,
+  isZakaTicketUsed,
+  markZakaTicketUsed,
+  restoreZakaResult,
+  safeZakaReturnUrl,
+} from './zaka/zaka';
+import {
+  getZakaUiText,
+  renderZakaInvalidWarning,
+  renderZakaLoadingScreen,
+  renderZakaResultOverlay,
+  renderZakaStartScreen,
+  type ZakaOverlayState,
+  renderZakaStatusBanner,
+} from './ui/zakaView';
 import './ui/refine.css';
 import { isCpuPlayerId } from './cpu/player';
 import {
@@ -30,7 +58,12 @@ import type {
   HostSnapshotPayload,
   StateView,
 } from './types/message';
-import { DEFAULT_CPU_LEVEL, type RuleConfig } from './types/rule';
+import {
+  DEFAULT_CPU_LEVEL,
+  type GameLength,
+  type PlayerCount,
+  type RuleConfig,
+} from './types/rule';
 import {
   renderLobbyEntry,
   renderPermanentRoomOccupancy,
@@ -130,6 +163,20 @@ class MahjongApp {
   private readonly mainLayer: HTMLElement;
   private readonly chatToastLayer: HTMLElement;
   private readonly floatingLayer: HTMLElement;
+  private readonly zakaBridge: ZakaBridgeApi | null;
+  private zakaTicket: ZakaTicket | null = null;
+  private zakaLanguage: ZakaLanguage = 'ja';
+  private zakaTicketInvalid = false;
+  private zakaPlayerCount: PlayerCount = 4;
+  private zakaGameLength: GameLength = 'tonpuu';
+  private zakaStartBusy = false;
+  private zakaStartError: string | null = null;
+  private zakaResultState: ZakaOverlayState | null = null;
+  private zakaPendingFinishInput: ZakaFinishInput | null = null;
+  private zakaResultTimerId: ReturnType<typeof setTimeout> | null = null;
+  private zakaResultTickerId: ReturnType<typeof setInterval> | null = null;
+  private zakaFinishStartedForTicket: string | null = null;
+  private zakaHandsPlayed = 0;
   private gameShell: HTMLElement | null = null;
   private gameContent: HTMLElement | null = null;
   private cleaningUpSession = false;
@@ -236,6 +283,7 @@ class MahjongApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    this.zakaBridge = window.ZakaBridge ?? null;
     this.mainLayer = document.createElement('div');
     this.mainLayer.className = 'app-main-layer';
     this.chatToastLayer = document.createElement('div');
@@ -262,7 +310,10 @@ class MahjongApp {
       cpuLevel: DEFAULT_CPU_LEVEL,
     };
 
+    this.initializeZakaIntegration();
+
     window.addEventListener('beforeunload', () => {
+      this.handleZakaBeforeUnload();
       this.stopRoomWatcher();
       this.cleanupSession();
     });
@@ -290,8 +341,128 @@ class MahjongApp {
     // 対局画面では横画面を必須にする（縦持ち時はローテーション案内で覆う）
     watchOrientation(() => this.syncOrientationOverlay());
 
-    this.savedSession = loadSavedSessionRecord();
+    this.savedSession = this.zakaTicket ? null : loadSavedSessionRecord();
     this.render();
+  }
+
+  private initializeZakaIntegration(): void {
+    const params = new URLSearchParams(window.location.search);
+    const hasTicketParameter = params.has('zk');
+    let ticketRead: ReturnType<ZakaBridgeApi['readTicket']> = null;
+
+    if (this.zakaBridge) {
+      try {
+        ticketRead = this.zakaBridge.readTicket(window.location.search);
+      } catch {
+        ticketRead = hasTicketParameter ? { ok: false, why: 'format' } : null;
+      }
+    } else if (hasTicketParameter) {
+      ticketRead = { ok: false, why: 'bridge-unavailable' };
+    }
+
+    if (ticketRead?.ok && isSupportedZakaTicket(ticketRead.ticket)) {
+      this.zakaTicket = ticketRead.ticket;
+      this.zakaLanguage = getZakaLanguage(ticketRead.ticket);
+      document.documentElement.lang = this.zakaLanguage;
+      document.body.classList.add('is-zaka-mode');
+    } else if (hasTicketParameter) {
+      this.zakaTicketInvalid = true;
+      this.zakaLanguage = navigator.language.toLowerCase().startsWith('en')
+        ? 'en'
+        : 'ja';
+      document.documentElement.lang = this.zakaLanguage;
+    }
+
+    let storedResult: ReturnType<ZakaBridgeApi['unsent']> = null;
+    try {
+      storedResult = this.zakaBridge?.unsent() ?? null;
+    } catch {
+      storedResult = null;
+    }
+
+    if (storedResult) {
+      const decoded = restoreZakaResult(this.zakaBridge!, storedResult);
+      const restored =
+        this.zakaTicket?.id === decoded.id
+          ? {
+              ...decoded,
+              url: buildZakaReturnUrl(this.zakaTicket.ret, decoded.token),
+            }
+          : decoded;
+      this.zakaResultState = {
+        kind: 'result',
+        result: restored,
+        markedSent: false,
+        pendingOtherTicket: Boolean(
+          this.zakaTicket && this.zakaTicket.id !== restored.id,
+        ),
+      };
+    } else if (
+      this.zakaTicket &&
+      isZakaTicketUsed(this.zakaTicket.id)
+    ) {
+      this.zakaResultState = { kind: 'already-used' };
+    }
+  }
+
+  private startZakaGame(): void {
+    const ticket = this.zakaTicket;
+    if (!ticket || !this.zakaBridge || this.zakaStartBusy) return;
+
+    if (isZakaTicketUsed(ticket.id)) {
+      this.zakaResultState = { kind: 'already-used' };
+      this.render();
+      return;
+    }
+
+    try {
+      const outstanding = this.zakaBridge.unsent();
+      if (outstanding) {
+        const decoded = restoreZakaResult(this.zakaBridge, outstanding);
+        const restored = decoded.id === ticket.id
+          ? { ...decoded, url: buildZakaReturnUrl(ticket.ret, decoded.token) }
+          : decoded;
+        this.zakaResultState = {
+          kind: 'result',
+          result: restored,
+          markedSent: false,
+          pendingOtherTicket: restored.id !== ticket.id,
+        };
+        this.render();
+        return;
+      }
+    } catch {
+      this.zakaStartError = getZakaUiText(this.zakaLanguage, 'pendingOther') as string;
+      this.render();
+      return;
+    }
+
+    this.zakaStartBusy = true;
+    this.zakaStartError = null;
+    this.zakaHandsPlayed = 0;
+    this.zakaPendingFinishInput = null;
+    this.zakaFinishStartedForTicket = null;
+
+    markZakaTicketUsed(ticket);
+    const playerName = ticket.name || (this.zakaLanguage === 'en' ? 'You' : '自分');
+    const ruleConfig: RuleConfig = {
+      playerCount: this.zakaPlayerCount,
+      gameLength: this.zakaGameLength,
+      initialPoints: ticket.pts,
+      tobi: true,
+      allowKuitan: true,
+      allowAtozuke: true,
+      honbaBonus: true,
+      cpuLevel: DEFAULT_CPU_LEVEL,
+    };
+    this.formState.playerName = playerName;
+    this.formState.playerCount = this.zakaPlayerCount;
+    this.formState.gameLength = this.zakaGameLength;
+    this.formState.cpuCount = this.zakaPlayerCount - 1;
+    this.formState.cpuLevel = DEFAULT_CPU_LEVEL;
+
+    // Zaka tables are local CPU games only: no PeerJS room, wallet, or result endpoint.
+    this.createRoom(playerName, ruleConfig, this.zakaPlayerCount - 1, true, true);
   }
 
   private buildHostCallbacks(
@@ -806,6 +977,18 @@ class MahjongApp {
       this.roundEndStep = 'details';
     }
     this.currentView = view;
+    if (this.zakaTicket && view.phase !== 'lobby') {
+      this.zakaStartBusy = false;
+      if (view.round) {
+        this.zakaHandsPlayed = Math.max(
+          this.zakaHandsPlayed,
+          view.round.roundIndex + 1,
+        );
+      }
+      if (view.phase === 'finished' && prevView?.phase !== 'finished') {
+        this.handleZakaGameFinished(view);
+      }
+    }
     if (prevView?.phase === 'lobby' && view.phase !== 'lobby') {
       this.clearLobbyChatToast();
       if (this.cheatOpen || this.checkOpen) {
@@ -995,6 +1178,16 @@ class MahjongApp {
   }
 
   private returnToLobby(options: { skipTransfer?: boolean } = {}): void {
+    if (this.zakaTicket) {
+      if (
+        this.currentView &&
+        this.currentView.phase !== 'lobby' &&
+        this.currentView.phase !== 'finished'
+      ) {
+        this.confirmLeaveGame();
+      }
+      return;
+    }
     if (
       !options.skipTransfer &&
       this.activeSession?.role === 'host' &&
@@ -1076,12 +1269,20 @@ class MahjongApp {
     }
   }
 
+  /** Zaka の英語チケット時のみ、対局中の卓上UIを英語化する（通常の麻雀モードは日本語のまま） */
+  private isZakaEnglishTable(): boolean {
+    return Boolean(this.zakaTicket && this.zakaLanguage === 'en');
+  }
+
   private getHostStatusBannerText(): string | null {
+    const isEnglish = this.isZakaEnglishTable();
     if (this.activeSession?.role === 'client' && this.hostAway) {
-      return 'ホストが画面を離れています';
+      return isEnglish ? 'The host has left the screen.' : 'ホストが画面を離れています';
     }
     if (this.activeSession?.role === 'host' && this.hostTabWarning) {
-      return '警告: タブが背面になっています。対局中はホスト画面を開いたままにしてください（通信やCPU進行が停止する場合があります）。';
+      return isEnglish
+        ? 'Warning: this tab is in the background. Keep the host screen open during the game (communication and CPU turns may stop).'
+        : '警告: タブが背面になっています。対局中はホスト画面を開いたままにしてください（通信やCPU進行が停止する場合があります）。';
     }
     return null;
   }
@@ -1096,7 +1297,10 @@ class MahjongApp {
 
   private syncRoomWatcher(): void {
     const shouldWatch =
-      this.root.isConnected && !this.currentView && !this.busy;
+      !this.zakaTicket &&
+      this.root.isConnected &&
+      !this.currentView &&
+      !this.busy;
     if (!shouldWatch) {
       this.stopRoomWatcher();
       return;
@@ -1104,7 +1308,10 @@ class MahjongApp {
     if (this.roomWatcher) return;
     this.roomWatcher = new PermanentRoomWatcher({
       shouldContinue: () =>
-        this.root.isConnected && !this.currentView && !this.busy,
+        !this.zakaTicket &&
+        this.root.isConnected &&
+        !this.currentView &&
+        !this.busy,
       onRoomUpdate: (roomId, state) => {
         this.roomStatuses[roomId] = state;
         if (!this.currentView) {
@@ -1548,7 +1755,10 @@ class MahjongApp {
         const res = await enterLandscapeFullscreen();
         if (!res.fullscreen) {
           this.fullscreenError =
-            res.error ?? 'フル画面表示に切り替えられませんでした。';
+            res.error ??
+            (this.isZakaEnglishTable()
+              ? 'Could not switch to fullscreen.'
+              : 'フル画面表示に切り替えられませんでした。');
         } else if (res.error) {
           this.fullscreenError = res.error;
         }
@@ -1576,6 +1786,18 @@ class MahjongApp {
 
   /** 対局中に卓上から部屋を抜ける（誤タップ防止のためアプリ内ダイアログで確認する） */
   private confirmLeaveGame(): void {
+    if (this.zakaTicket) {
+      if (
+        this.currentView?.phase === 'finished' ||
+        this.zakaResultState !== null ||
+        this.zakaPendingFinishInput !== null
+      ) {
+        return;
+      }
+      this.leaveConfirmPending = true;
+      this.render();
+      return;
+    }
     if (this.currentView?.phase === 'finished') {
       this.returnToLobby();
       return;
@@ -1584,7 +1806,252 @@ class MahjongApp {
     this.render();
   }
 
+  private buildZakaResultInput(
+    status: ZakaResultStatus,
+    view: StateView | null = this.currentView,
+  ): ZakaFinishInput | null {
+    const ticket = this.zakaTicket;
+    if (!ticket || !view) return null;
+    const self = view.players.find((player) => player.playerId === view.viewerPlayerId);
+    if (!self) return null;
+
+    const orderedPlayers = [...view.players].sort((a, b) => a.seatIndex - b.seatIndex);
+    const seats: ZakaSeatCode[] = orderedPlayers.map((player) =>
+      player.playerId === view.viewerPlayerId
+        ? 'me'
+        : isCpuPlayerId(player.playerId)
+          ? 'n'
+          : 'h',
+    );
+    if (
+      seats.length < 3 ||
+      seats.length > 4 ||
+      seats.filter((seat) => seat === 'me').length !== 1
+    ) {
+      return null;
+    }
+
+    const maxTablePoints = ticket.pts * orderedPlayers.length;
+    const final = Math.min(maxTablePoints, Math.max(0, Math.round(self.score)));
+    const roundHandsPlayed = view.round ? view.round.roundIndex + 1 : 0;
+    return {
+      final,
+      st: status,
+      seats,
+      hands: Math.max(1, this.zakaHandsPlayed, roundHandsPlayed),
+    };
+  }
+
+  private leaveZakaGame(): void {
+    this.leaveConfirmPending = false;
+    const result = this.buildZakaResultInput('quit');
+    if (!result) {
+      const message = getZakaUiText(this.zakaLanguage, 'leaveResultError');
+      this.errorBanner = typeof message === 'string' ? message : '';
+      this.render();
+      return;
+    }
+    this.beginZakaFinish(result);
+  }
+
+  private clearZakaResultTimers(): void {
+    if (this.zakaResultTimerId !== null) {
+      clearTimeout(this.zakaResultTimerId);
+      this.zakaResultTimerId = null;
+    }
+    if (this.zakaResultTickerId !== null) {
+      clearInterval(this.zakaResultTickerId);
+      this.zakaResultTickerId = null;
+    }
+  }
+
+  private beginZakaFinish(result: ZakaFinishInput): void {
+    const ticket = this.zakaTicket;
+    if (!ticket || !this.zakaBridge) return;
+    if (
+      this.zakaFinishStartedForTicket === ticket.id ||
+      this.zakaPendingFinishInput !== null
+    ) {
+      return;
+    }
+
+    const remainingMs = getZakaEndResultDelayMs(ticket);
+    if (result.st === 'end' && remainingMs > 0) {
+      this.zakaPendingFinishInput = result;
+      this.zakaResultState = {
+        kind: 'waiting',
+        seconds: Math.ceil(remainingMs / 1000),
+      };
+      this.render();
+      this.zakaResultTickerId = setInterval(() => {
+        if (this.zakaResultState?.kind !== 'waiting') return;
+        const seconds = Math.max(
+          0,
+          Math.ceil(getZakaEndResultDelayMs(ticket) / 1000),
+        );
+        this.zakaResultState = { kind: 'waiting', seconds };
+        const label = this.floatingLayer.querySelector<HTMLElement>(
+          '.zaka-wait-seconds',
+        );
+        const message = getZakaUiText(this.zakaLanguage, 'waitSeconds');
+        if (label && typeof message === 'function') {
+          label.textContent = message(seconds);
+        }
+      }, 1000);
+      this.zakaResultTimerId = setTimeout(() => {
+        const pending = this.zakaPendingFinishInput;
+        if (pending) this.completeZakaFinish(pending);
+      }, remainingMs);
+      return;
+    }
+
+    this.completeZakaFinish(result);
+  }
+
+  private completeZakaFinish(
+    result: ZakaFinishInput,
+    shouldRender = true,
+  ): void {
+    const ticket = this.zakaTicket;
+    const bridge = this.zakaBridge;
+    if (!ticket || !bridge || this.zakaFinishStartedForTicket === ticket.id) return;
+
+    this.zakaFinishStartedForTicket = ticket.id;
+    this.zakaPendingFinishInput = null;
+    this.clearZakaResultTimers();
+    try {
+      const output = bridge.finish(ticket, result);
+      const restored = restoreZakaResult(bridge, {
+        id: ticket.id,
+        token: output.token,
+        url: buildZakaReturnUrl(ticket.ret, output.token),
+      });
+      this.zakaResultState = {
+        kind: 'result',
+        result: restored,
+        markedSent: false,
+      };
+    } catch {
+      this.zakaResultState = { kind: 'already-used' };
+    }
+    if (shouldRender) this.render();
+  }
+
+  private handleZakaBeforeUnload(): void {
+    const ticket = this.zakaTicket;
+    if (
+      !ticket ||
+      !this.zakaBridge ||
+      this.zakaFinishStartedForTicket === ticket.id
+    ) {
+      return;
+    }
+
+    let result = this.zakaPendingFinishInput;
+    if (result?.st === 'end' && getZakaEndResultDelayMs(ticket) > 0) {
+      // If the page is closed during the mandatory end-result wait, preserve the
+      // current score as a quit result rather than issue an early end token.
+      result = { ...result, st: 'quit' };
+    }
+    if (!result && this.currentView && this.currentView.phase !== 'lobby') {
+      const requestedStatus: ZakaResultStatus =
+        this.currentView.phase === 'finished' &&
+        getZakaEndResultDelayMs(ticket) === 0
+          ? 'end'
+          : 'quit';
+      result = this.buildZakaResultInput(requestedStatus, this.currentView);
+    }
+    if (!result && this.activeSession) {
+      result = {
+        final: ticket.pts,
+        st: 'quit',
+        seats: [
+          'me',
+          ...Array.from({ length: this.zakaPlayerCount - 1 }, () => 'n' as const),
+        ],
+        hands: 0,
+      };
+    }
+    if (result) this.completeZakaFinish(result, false);
+  }
+
+  private handleZakaGameFinished(view: StateView): void {
+    const result = this.buildZakaResultInput('end', view);
+    if (result) this.beginZakaFinish(result);
+  }
+
+  private handleZakaMarkSent(): void {
+    try {
+      this.zakaBridge?.sent();
+    } catch {
+      // The UI still records the explicit user action in this page session.
+    }
+    this.zakaResultState = { kind: 'sent' };
+    this.render();
+    this.renderFloating();
+  }
+
+  private openZakaReturnUrl(value: string): void {
+    const safeUrl = safeZakaReturnUrl(value);
+    if (safeUrl) window.location.assign(safeUrl);
+  }
+
+  private renderZakaLeaveConfirmModal(): HTMLElement {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop overlay-backdrop-modal leave-confirm-modal zaka-leave-confirm-modal';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-labelledby', 'zaka-leave-title');
+
+    const panel = document.createElement('div');
+    panel.className = 'overlay-panel';
+    panel.style.maxWidth = '420px';
+
+    const text = (key: 'leaveTitle' | 'leaveDescription' | 'continueGame' | 'leaveSeat') => {
+      const value = getZakaUiText(this.zakaLanguage, key);
+      return typeof value === 'string' ? value : '';
+    };
+    const title = document.createElement('h3');
+    title.id = 'zaka-leave-title';
+    title.style.margin = '0';
+    title.style.color = 'var(--accent-gold)';
+    title.textContent = text('leaveTitle');
+
+    const description = document.createElement('p');
+    description.className = 'hub-sub';
+    description.style.margin = '0';
+    description.textContent = text('leaveDescription');
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
+    actions.style.justifyContent = 'flex-end';
+    actions.style.gap = '8px';
+
+    const continueButton = document.createElement('button');
+    continueButton.type = 'button';
+    continueButton.className = 'btn btn-secondary';
+    continueButton.textContent = text('continueGame');
+    continueButton.addEventListener('click', () => {
+      this.leaveConfirmPending = false;
+      this.render();
+    });
+
+    const leaveButton = document.createElement('button');
+    leaveButton.type = 'button';
+    leaveButton.className = 'btn btn-danger zaka-leave-seat-button';
+    leaveButton.textContent = text('leaveSeat');
+    leaveButton.addEventListener('click', () => this.leaveZakaGame());
+
+    actions.append(continueButton, leaveButton);
+    panel.append(title, description, actions);
+    backdrop.appendChild(panel);
+    return backdrop;
+  }
+
   private renderLeaveConfirmModal(): HTMLElement {
+    if (this.zakaTicket) return this.renderZakaLeaveConfirmModal();
+
     const backdrop = document.createElement('div');
     backdrop.className = 'overlay-backdrop overlay-backdrop-modal leave-confirm-modal';
     backdrop.setAttribute('role', 'dialog');
@@ -1648,6 +2115,7 @@ class MahjongApp {
   private syncOrientationOverlay(): void {
     const existing = document.querySelector('.rotate-overlay');
     const needsOverlay =
+      !this.zakaTicket &&
       Boolean(this.currentView) &&
       this.currentView!.phase !== 'lobby' &&
       shouldBlockForOrientation();
@@ -1674,7 +2142,12 @@ class MahjongApp {
     const rightControls = document.createElement('div');
     rightControls.className = 'top-bar-right';
 
-    if (this.activeSession && this.currentView && this.currentView.phase !== 'lobby') {
+    if (
+      !this.zakaTicket &&
+      this.activeSession &&
+      this.currentView &&
+      this.currentView.phase !== 'lobby'
+    ) {
       const resetBtn = document.createElement('button');
       resetBtn.type = 'button';
       resetBtn.className = 'btn btn-secondary';
@@ -1721,7 +2194,9 @@ class MahjongApp {
     close.type = 'button';
     close.className = 'btn btn-secondary';
     close.style.padding = '4px 10px';
-    close.textContent = '閉じる';
+    close.textContent = this.zakaTicket && this.zakaLanguage === 'en'
+      ? 'Close'
+      : '閉じる';
     close.addEventListener('click', () => {
       this.errorBanner = null;
       this.render();
@@ -1768,6 +2243,9 @@ class MahjongApp {
       if (this.errorBanner) {
         shell.appendChild(this.buildErrorBanner());
       }
+      if (this.zakaTicketInvalid && !this.zakaTicket) {
+        shell.appendChild(renderZakaInvalidWarning(this.zakaLanguage));
+      }
       if (hostStatusBannerText) {
         const awayBanner = document.createElement('div');
         awayBanner.className = 'host-away-banner';
@@ -1795,6 +2273,9 @@ class MahjongApp {
         const shell = document.createElement('div');
         shell.className = 'app-shell app-shell-table-only';
         shell.appendChild(this.buildTopBar(true));
+        if (this.zakaTicket) {
+          shell.appendChild(renderZakaStatusBanner(this.zakaTicket, this.zakaLanguage));
+        }
 
         content = document.createElement('main');
         content.className = 'table-only-main';
@@ -1871,16 +2352,42 @@ class MahjongApp {
 
     if (!view) {
       this.lastRenderedGameView = null;
-      renderLobbyEntry(content, this.formState, lobbyHandlers, this.busy, {
-        savedSession: this.savedSession,
-        roomStatuses: this.roomStatuses,
-        roomRefreshing: this.roomProbeRefreshing,
-      });
+      if (this.zakaTicket) {
+        content.replaceChildren(
+          renderZakaStartScreen({
+            ticket: this.zakaTicket,
+            lang: this.zakaLanguage,
+            playerCount: this.zakaPlayerCount,
+            gameLength: this.zakaGameLength,
+            busy: this.zakaStartBusy,
+            error: this.zakaStartError,
+            onPlayerCountChange: (playerCount) => {
+              this.zakaPlayerCount = playerCount;
+              this.render();
+            },
+            onGameLengthChange: (gameLength) => {
+              this.zakaGameLength = gameLength;
+              this.render();
+            },
+            onStart: () => this.startZakaGame(),
+          }),
+        );
+      } else {
+        renderLobbyEntry(content, this.formState, lobbyHandlers, this.busy, {
+          savedSession: this.savedSession,
+          roomStatuses: this.roomStatuses,
+          roomRefreshing: this.roomProbeRefreshing,
+        });
+      }
     } else if (view.phase === 'lobby') {
       this.lastRenderedGameView = null;
-      renderWaitingRoom(content, view, lobbyHandlers, {
-        unreadChatCount: this.unreadChatCount,
-      });
+      if (this.zakaTicket) {
+        content.replaceChildren(renderZakaLoadingScreen(this.zakaLanguage));
+      } else {
+        renderWaitingRoom(content, view, lobbyHandlers, {
+          unreadChatCount: this.unreadChatCount,
+        });
+      }
     } else {
       renderGameTable(
         content,
@@ -1919,7 +2426,11 @@ class MahjongApp {
             this.render();
           },
           onResetToLobby: () => {
-            if (this.activeSession?.role === 'host' && !this.actionInFlight) {
+            if (
+              !this.zakaTicket &&
+              this.activeSession?.role === 'host' &&
+              !this.actionInFlight
+            ) {
               this.activeSession.session.resetToLobby();
             }
           },
@@ -1997,7 +2508,9 @@ class MahjongApp {
               this.activeSession.session.advanceRound();
             }
           },
-          onReturnToLobby: () => this.returnToLobby(),
+          onReturnToLobby: () => {
+            if (!this.zakaTicket) this.returnToLobby();
+          },
         },
         {
           riichiSelectingMode: this.riichiSelectingMode,
@@ -2007,13 +2520,15 @@ class MahjongApp {
           selectedTileId: this.selectedDiscardTileId,
           roundEndStep: this.roundEndStep,
           unreadChatCount: this.unreadChatCount,
+          hideChat: Boolean(this.zakaTicket),
+          language: this.zakaTicket ? this.zakaLanguage : undefined,
           perspectiveSeatIndex: this.perspectiveSeatIndex,
           hostStatusBanner: hostStatusBannerText,
           prevView: this.lastRenderedGameView,
           prevPerspectiveSeatIndex: this.lastRenderedPerspectiveSeatIndex,
           discardOriginSnapshot,
           chatBubbles: this.buildActiveChatBubbles(),
-          enable3dTable: this.table3dEnabled,
+          enable3dTable: this.zakaTicket ? false : this.table3dEnabled,
           cameraPreset: this.table3dCameraPreset,
         },
       );
@@ -2026,9 +2541,33 @@ class MahjongApp {
     }
     this.syncOrientationOverlay();
     this.syncRoomWatcher();
+    if (
+      this.zakaResultState ||
+      this.floatingLayer.querySelector('.zaka-result-backdrop')
+    ) {
+      this.renderFloating();
+    }
   }
 
   private renderFloating(): void {
+    if (this.zakaResultState) {
+      this.cleanupChatAutoScroll();
+      this.floatingLayer.innerHTML = '';
+      this.floatingLayer.appendChild(
+        renderZakaResultOverlay({
+          lang: this.zakaLanguage,
+          state: this.zakaResultState,
+          onMarkSent: () => this.handleZakaMarkSent(),
+          onBackToZaka: (url) => this.openZakaReturnUrl(url),
+        }),
+      );
+      return;
+    }
+
+    if (this.floatingLayer.querySelector('.zaka-result-backdrop')) {
+      this.floatingLayer.innerHTML = '';
+    }
+
     const existingSettingsPanel =
       this.floatingLayer.querySelector<HTMLElement>('.table-settings-panel');
     const savedSettingsScrollTop = existingSettingsPanel?.scrollTop ?? 0;
@@ -2757,13 +3296,14 @@ class MahjongApp {
     const header = document.createElement('div');
     header.className = 'table-modal-header';
 
+    const isEnglish = this.isZakaEnglishTable();
     const title = document.createElement('h3');
-    title.textContent = '設定';
+    title.textContent = isEnglish ? 'Settings' : '設定';
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'btn btn-secondary table-modal-close-btn';
-    closeBtn.textContent = '閉じる';
+    closeBtn.textContent = isEnglish ? 'Close' : '閉じる';
     closeBtn.addEventListener('click', () => {
       this.settingsOpen = false;
       this.renderFloating();
@@ -2776,8 +3316,9 @@ class MahjongApp {
 
     const label = document.createElement('div');
     label.className = 'setting-toggle-label';
-    label.innerHTML =
-      '<strong>フル画面表示（横画面固定）</strong><span class="hub-sub">画面全体を広く使い、対応端末では横向きに固定します</span>';
+    label.innerHTML = isEnglish
+      ? '<strong>Fullscreen (landscape)</strong><span class="hub-sub">Expand the display; supported devices may lock to landscape.</span>'
+      : '<strong>フル画面表示（横画面固定）</strong><span class="hub-sub">画面全体を広く使い、対応端末では横向きに固定します</span>';
 
     const active = isFullscreenActive();
     const toggleBtn = document.createElement('button');
@@ -2785,7 +3326,7 @@ class MahjongApp {
     toggleBtn.className = `toggle-switch setting-toggle-controls${active ? ' is-on' : ''}`;
     toggleBtn.setAttribute('role', 'switch');
     toggleBtn.setAttribute('aria-checked', active ? 'true' : 'false');
-    toggleBtn.setAttribute('aria-label', 'フル画面表示');
+    toggleBtn.setAttribute('aria-label', isEnglish ? 'Fullscreen display' : 'フル画面表示');
 
     const track = document.createElement('span');
     track.className = 'toggle-track';
@@ -2810,8 +3351,9 @@ class MahjongApp {
 
     const soundLabel = document.createElement('div');
     soundLabel.className = 'setting-toggle-label';
-    soundLabel.innerHTML =
-      '<strong>効果音</strong><span class="hub-sub">打牌・ツモ・リーチ・鳴き・和了などの音を再生します</span>';
+    soundLabel.innerHTML = isEnglish
+      ? '<strong>Sound effects</strong><span class="hub-sub">Play sounds for discards, draws, riichi, calls, wins, and more.</span>'
+      : '<strong>効果音</strong><span class="hub-sub">打牌・ツモ・リーチ・鳴き・和了などの音を再生します</span>';
 
     const soundActive = soundEngine.isEnabled();
     const soundToggleBtn = document.createElement('button');
@@ -2819,7 +3361,7 @@ class MahjongApp {
     soundToggleBtn.className = `toggle-switch setting-toggle-controls${soundActive ? ' is-on' : ''}`;
     soundToggleBtn.setAttribute('role', 'switch');
     soundToggleBtn.setAttribute('aria-checked', soundActive ? 'true' : 'false');
-    soundToggleBtn.setAttribute('aria-label', '効果音');
+    soundToggleBtn.setAttribute('aria-label', isEnglish ? 'Sound effects' : '効果音');
 
     const soundTrack = document.createElement('span');
     soundTrack.className = 'toggle-track';
@@ -2881,9 +3423,10 @@ class MahjongApp {
 
     table3dRow.append(table3dLabel, table3dBtn);
 
-    panel.append(header, row, soundRow, table3dRow);
+    panel.append(header, row, soundRow);
+    if (!this.zakaTicket) panel.appendChild(table3dRow);
 
-    if (this.table3dEnabled) {
+    if (!this.zakaTicket && this.table3dEnabled) {
       const cameraRow = document.createElement('div');
       cameraRow.className = 'setting-camera-row';
 
@@ -2945,12 +3488,17 @@ class MahjongApp {
         const handoverBox = document.createElement('div');
         handoverBox.className = 'setting-handover-box';
 
+        const isEnglishTable = this.isZakaEnglishTable();
         const handoverTitle = document.createElement('strong');
-        handoverTitle.textContent = 'ホスト権限の引き継ぎ';
+        handoverTitle.textContent = isEnglishTable
+          ? 'Transfer host role'
+          : 'ホスト権限の引き継ぎ';
 
         const handoverSub = document.createElement('span');
         handoverSub.className = 'hub-sub';
-        handoverSub.textContent = '他のオンライン参加者へホスト権限を譲ります';
+        handoverSub.textContent = isEnglishTable
+          ? 'Give host permissions to another online participant.'
+          : '他のオンライン参加者へホスト権限を譲ります';
 
         const btnRow = document.createElement('div');
         btnRow.className = 'setting-handover-btns';
@@ -2960,7 +3508,7 @@ class MahjongApp {
           const b = document.createElement('button');
           b.type = 'button';
           b.className = 'btn btn-secondary';
-          b.textContent = `${p.name} に譲る`;
+          b.textContent = isEnglishTable ? `Give to ${p.name}` : `${p.name} に譲る`;
           b.addEventListener('click', () => {
             this.settingsOpen = false;
             this.renderFloating();

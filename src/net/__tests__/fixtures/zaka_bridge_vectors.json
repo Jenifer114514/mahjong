@@ -1,0 +1,42 @@
+{
+ "key": "82749c16b6489cb211c1d685350fbc156369c7e286c35a5580dc75cb1338554d",
+ "ticketKey": "171a8597a8ad10ba51cf557cb11b4fd340b0709be35f6ac4bab5db1f97ecbd2c",
+ "resultKey": "46071d71d2a0ae5a895032b2519b19dd0efd692c83ce0c0a54221984d4a19c9f",
+ "sha256_abc": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+ "ticket": {
+  "v": 1,
+  "typ": "start",
+  "id": "0123456789abcdef",
+  "iat": 1790000000000,
+  "exp": 4102444800000,
+  "name": "Aya",
+  "stake": 1000,
+  "fee": 200,
+  "pts": 25000,
+  "tier": "BLITZ",
+  "ret": "https://example.org/zaka/index.html",
+  "lang": "ja"
+ },
+ "ticketToken": "eyJ2IjoxLCJ0eXAiOiJzdGFydCIsImlkIjoiMDEyMzQ1Njc4OWFiY2RlZiIsImlhdCI6MTc5MDAwMDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwMDAwLCJuYW1lIjoiQXlhIiwic3Rha2UiOjEwMDAsImZlZSI6MjAwLCJwdHMiOjI1MDAwLCJ0aWVyIjoiQkxJVFoiLCJyZXQiOiJodHRwczovL2V4YW1wbGUub3JnL3pha2EvaW5kZXguaHRtbCIsImxhbmciOiJqYSJ9.oacrStUtj9zbIqdzEwyMEehUZDj-Y_I0B9QFjQ-tp8M",
+ "ticketUrl": "https://example.org/mahjong/?zk=eyJ2IjoxLCJ0eXAiOiJzdGFydCIsImlkIjoiMDEyMzQ1Njc4OWFiY2RlZiIsImlhdCI6MTc5MDAwMDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwMDAwLCJuYW1lIjoiQXlhIiwic3Rha2UiOjEwMDAsImZlZSI6MjAwLCJwdHMiOjI1MDAwLCJ0aWVyIjoiQkxJVFoiLCJyZXQiOiJodHRwczovL2V4YW1wbGUub3JnL3pha2EvaW5kZXguaHRtbCIsImxhbmciOiJqYSJ9.oacrStUtj9zbIqdzEwyMEehUZDj-Y_I0B9QFjQ-tp8M",
+ "result": {
+  "v": 1,
+  "typ": "result",
+  "id": "0123456789abcdef",
+  "iat": 1790000000000,
+  "ts": 1790000600000,
+  "start": 25000,
+  "final": 31200,
+  "st": "end",
+  "seats": [
+   "me",
+   "a",
+   "p",
+   "n"
+  ],
+  "hands": 8
+ },
+ "resultToken": "eyJ2IjoxLCJ0eXAiOiJyZXN1bHQiLCJpZCI6IjAxMjM0NTY3ODlhYmNkZWYiLCJpYXQiOjE3OTAwMDAwMDAwMDAsInRzIjoxNzkwMDAwNjAwMDAwLCJzdGFydCI6MjUwMDAsImZpbmFsIjozMTIwMCwic3QiOiJlbmQiLCJzZWF0cyI6WyJtZSIsImEiLCJwIiwibiJdLCJoYW5kcyI6OH0.WNgwN3CfF4X5hAXvZexv4YF8cgvD0eiA4HTgKWiusOE",
+ "returnUrl": "https://example.org/zaka/index.html#zkr=eyJ2IjoxLCJ0eXAiOiJyZXN1bHQiLCJpZCI6IjAxMjM0NTY3ODlhYmNkZWYiLCJpYXQiOjE3OTAwMDAwMDAwMDAsInRzIjoxNzkwMDAwNjAwMDAwLCJzdGFydCI6MjUwMDAsImZpbmFsIjozMTIwMCwic3QiOiJlbmQiLCJzZWF0cyI6WyJtZSIsImEiLCJwIiwibiJdLCJoYW5kcyI6OH0.WNgwN3CfF4X5hAXvZexv4YF8cgvD0eiA4HTgKWiusOE",
+ "hmac_rfc4231_case2": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+}
