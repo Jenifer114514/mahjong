@@ -1,0 +1,478 @@
+/* ==========================================================================
+   UI Redesign Layer (src/ui/redesign.css)
+   Import AFTER styles.css and zaka.css in src/main.ts:
+     import './ui/redesign.css';
+   Also add Google Fonts (Shippori Mincho & Noto Sans JP) to index.html.
+   ========================================================================== */
+
+:root {
+  /* Palette: Midnight Indigo × Champagne Gold × Warm Ivory */
+  --bg-page: #070d1a;
+  --bg-felt: #162c54;
+  --bg-felt-dark: #0b1730;
+  --bg-panel: rgba(11, 20, 38, 0.78);
+  --border-gold: rgba(230, 194, 107, 0.30);
+  --accent-gold: #e6c26b;
+  --accent-gold-strong: #f5d887;
+  --accent-blue: #6aa7f8;
+  --accent-green: #5ec29b;
+  --accent-red: #e05a5a;
+  --text-main: #f4f1ea;
+  --text-muted: #98a8c2;
+  --tile-bg: #f6f3eb;
+  --tile-edge: #dcd5c5;
+
+  /* Typography & Motion Tokens */
+  --font-display: 'Shippori Mincho', 'Hiragino Mincho ProN', 'Yu Mincho', serif;
+  --font-sans: 'Noto Sans JP', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+  --glass-bg: rgba(10, 18, 34, 0.72);
+  --glass-border: rgba(255, 255, 255, 0.11);
+  --glass-highlight: inset 0 1px 0 rgba(255, 248, 228, 0.08);
+}
+
+/* --------------------------------------------------------------------------
+   1. Base Typography & Numeric Alignment
+   -------------------------------------------------------------------------- */
+
+html,
+body {
+  font-family: var(--font-sans);
+  background-color: var(--bg-page);
+  color: var(--text-main);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.seat-rank-badge,
+.permanent-room-occupancy,
+.permanent-room-code {
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------------
+   2. Lobby: Atmosphere, Cards & Visual Hierarchy
+   -------------------------------------------------------------------------- */
+
+.lobby-wrap {
+  position: relative;
+  background:
+    radial-gradient(ellipse 80% 50% at 50% -10%, rgba(230, 194, 107, 0.11), transparent 60%),
+    radial-gradient(ellipse 70% 60% at 50% 110%, rgba(30, 62, 118, 0.28), transparent 65%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Cg fill='none' stroke='%23e6c26b' stroke-opacity='0.045' stroke-width='0.8'%3E%3Cpath d='M32 0L64 32L32 64L0 32Z'/%3E%3Cpath d='M32 0V64M0 32H64'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+.lobby-wrap h1,
+.lobby-wrap h2,
+.permanent-rooms-header h2,
+.permanent-rooms-header h3,
+.waiting-room-header h2 {
+  font-family: var(--font-display);
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+
+/* Glassmorphic Cards instead of flat dashboard boxes */
+.card {
+  background: linear-gradient(
+    180deg,
+    rgba(16, 28, 52, 0.84) 0%,
+    rgba(9, 17, 34, 0.90) 100%
+  );
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    var(--glass-highlight),
+    0 14px 36px rgba(2, 6, 16, 0.45);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-radius: 16px;
+  transition: border-color 0.25s var(--ease-snappy), transform 0.25s var(--ease-snappy);
+}
+
+.card:hover {
+  border-color: rgba(230, 194, 107, 0.24);
+}
+
+/* Inputs */
+.text-input {
+  background: rgba(5, 10, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  color: var(--text-main);
+  transition: border-color 0.2s var(--ease-snappy), box-shadow 0.2s var(--ease-snappy);
+}
+
+.text-input:focus {
+  outline: none;
+  border-color: var(--accent-gold);
+  box-shadow: 0 0 0 3px rgba(230, 194, 107, 0.16);
+}
+
+/* --------------------------------------------------------------------------
+   3. Lobby Buttons: Unified Gold Hero + Quiet Secondary
+   -------------------------------------------------------------------------- */
+
+.btn {
+  border-radius: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  transition:
+    transform 0.22s var(--ease-snappy),
+    box-shadow 0.22s var(--ease-snappy),
+    background 0.22s var(--ease-snappy),
+    border-color 0.22s var(--ease-snappy);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.985);
+}
+
+/* Replace bright SaaS blue with refined Champagne Gold */
+.btn-primary {
+  background: linear-gradient(180deg, #f2d58a 0%, #d4a648 100%);
+  color: #161108;
+  border: 1px solid rgba(255, 236, 179, 0.55);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 252, 240, 0.6),
+    0 6px 20px rgba(212, 166, 72, 0.24);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #fae29e 0%, #dfb253 100%);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 252, 240, 0.7),
+    0 10px 26px rgba(212, 166, 72, 0.34);
+}
+
+.btn-secondary {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-main);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: rgba(230, 194, 107, 0.10);
+  border-color: rgba(230, 194, 107, 0.40);
+  color: var(--accent-gold-strong);
+}
+
+/* Give CPU Solo & Room Start stronger hero presence, soften repeated room-enter buttons */
+.card.card-local {
+  border-color: rgba(230, 194, 107, 0.34);
+  background: linear-gradient(
+    160deg,
+    rgba(30, 44, 74, 0.86) 0%,
+    rgba(11, 20, 38, 0.94) 100%
+  );
+}
+
+.permanent-room-enter-btn.btn-primary {
+  background: rgba(230, 194, 107, 0.12);
+  color: var(--accent-gold-strong);
+  border: 1px solid rgba(230, 194, 107, 0.36);
+  box-shadow: none;
+}
+
+.permanent-room-enter-btn.btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #f2d58a 0%, #d4a648 100%);
+  color: #161108;
+  border-color: rgba(255, 236, 179, 0.6);
+  box-shadow: 0 8px 20px rgba(212, 166, 72, 0.28);
+}
+
+/* Segmented controls (4P/3P, East/South) */
+.segmented {
+  background: rgba(5, 10, 22, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  padding: 3px;
+}
+
+.seg-btn {
+  border-radius: 7px;
+  transition: background 0.2s var(--ease-snappy), color 0.2s var(--ease-snappy);
+}
+
+.seg-btn.is-active,
+.seg-btn[aria-pressed="true"] {
+  background: rgba(230, 194, 107, 0.18);
+  color: var(--accent-gold-strong);
+  border-color: rgba(230, 194, 107, 0.45);
+}
+
+/* --------------------------------------------------------------------------
+   4. Permanent Rooms: Bronze / Silver / Gold Tier Distinction
+   -------------------------------------------------------------------------- */
+
+.permanent-room-item {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(16, 27, 50, 0.82), rgba(9, 16, 32, 0.92));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), 0 8px 24px rgba(0, 0, 0, 0.32);
+  transition: transform 0.25s var(--ease-snappy), border-color 0.25s var(--ease-snappy);
+}
+
+.permanent-room-item::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  opacity: 0.9;
+}
+
+.permanent-room-item:hover {
+  transform: translateY(-2px);
+}
+
+.permanent-room-name {
+  font-family: var(--font-display);
+  letter-spacing: 0.08em;
+}
+
+/* Bronze */
+.permanent-room-item.is-bronze::before {
+  background: linear-gradient(90deg, transparent, #c77d4e, #eab084, #c77d4e, transparent);
+}
+.permanent-room-item.is-bronze:hover {
+  border-color: rgba(205, 127, 78, 0.48);
+}
+.permanent-room-tier.is-bronze {
+  color: #e8b08a;
+  border-color: rgba(205, 127, 78, 0.45);
+  background: rgba(205, 127, 78, 0.14);
+}
+
+/* Silver */
+.permanent-room-item.is-silver::before {
+  background: linear-gradient(90deg, transparent, #9eb4cc, #e2edf8, #9eb4cc, transparent);
+}
+.permanent-room-item.is-silver:hover {
+  border-color: rgba(186, 206, 228, 0.48);
+}
+.permanent-room-tier.is-silver {
+  color: #dbe8f6;
+  border-color: rgba(186, 206, 228, 0.45);
+  background: rgba(186, 206, 228, 0.14);
+}
+
+/* Gold */
+.permanent-room-item.is-gold {
+  background: linear-gradient(180deg, rgba(32, 34, 52, 0.86), rgba(11, 17, 34, 0.94));
+}
+.permanent-room-item.is-gold::before {
+  background: linear-gradient(90deg, transparent, #c99a3a, #fce49c, #c99a3a, transparent);
+}
+.permanent-room-item.is-gold:hover {
+  border-color: rgba(230, 194, 107, 0.56);
+}
+.permanent-room-tier.is-gold {
+  color: #fae092;
+  border-color: rgba(230, 194, 107, 0.52);
+  background: rgba(230, 194, 107, 0.16);
+}
+
+/* --------------------------------------------------------------------------
+   5. Table Screen: Vignette Lighting, Frosted HUD & Overlap Fixes
+   -------------------------------------------------------------------------- */
+
+/* Spotlight vignette + subtle inner frame shadow on the felt */
+.table-felt {
+  position: relative;
+}
+
+.table-felt::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 68% 62% at 50% 48%,
+    rgba(255, 248, 225, 0.04) 0%,
+    rgba(7, 14, 28, 0.08) 58%,
+    rgba(3, 8, 18, 0.44) 100%
+  );
+  box-shadow: inset 0 0 42px rgba(2, 6, 14, 0.55);
+  z-index: 1;
+}
+
+/* Round start banner: refined typography & non-blocking */
+.round-start-banner {
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(7, 13, 26, 0.1) 0%,
+    rgba(9, 17, 34, 0.90) 20%,
+    rgba(9, 17, 34, 0.90) 80%,
+    rgba(7, 13, 26, 0.1) 100%
+  );
+  border-top: 1px solid rgba(230, 194, 107, 0.55);
+  border-bottom: 1px solid rgba(230, 194, 107, 0.55);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: opacity 0.35s var(--ease-snappy), transform 0.35s var(--ease-snappy);
+}
+
+.round-start-banner-title {
+  font-family: var(--font-display);
+  letter-spacing: 0.14em;
+  color: var(--accent-gold-strong);
+  text-shadow: 0 2px 14px rgba(230, 194, 107, 0.32);
+}
+
+.round-start-banner-sub {
+  color: var(--text-main);
+  letter-spacing: 0.08em;
+}
+
+.round-start-banner.is-leaving {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+}
+
+/* Player cards: frosted glass + prevent name/badge collisions */
+.seat-header {
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), 0 6px 18px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-radius: 12px;
+  transition:
+    border-color 0.25s var(--ease-snappy),
+    box-shadow 0.25s var(--ease-snappy);
+}
+
+.seat-header.is-turn,
+.seat-header.is-self-turn {
+  border-color: rgba(230, 194, 107, 0.72);
+  box-shadow:
+    var(--glass-highlight),
+    0 0 0 1px rgba(230, 194, 107, 0.28),
+    0 0 20px rgba(230, 194, 107, 0.22);
+}
+
+.seat-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.seat-card-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.seat-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  font-weight: 600;
+}
+
+.seat-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.seat-rank-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.seat-rank-badge.rank-1 {
+  color: #fce297;
+  background: rgba(230, 194, 107, 0.18);
+  border-color: rgba(230, 194, 107, 0.45);
+}
+
+.oya-tag {
+  font-family: var(--font-display);
+  background: rgba(224, 90, 90, 0.20);
+  color: #ffb0b0;
+  border: 1px solid rgba(224, 90, 90, 0.45);
+}
+
+.turn-tag {
+  background: rgba(230, 194, 107, 0.20);
+  color: var(--accent-gold-strong);
+  border: 1px solid rgba(230, 194, 107, 0.50);
+}
+
+/* Left 4-button HUD (理 / 和 / 鳴 / 切) */
+.table-left-actions {
+  background: rgba(8, 15, 29, 0.62);
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--glass-highlight), 0 8px 24px rgba(0, 0, 0, 0.34);
+  padding: 4px;
+}
+
+.left-action-tab {
+  font-family: var(--font-display);
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition:
+    background 0.2s var(--ease-snappy),
+    color 0.2s var(--ease-snappy),
+    border-color 0.2s var(--ease-snappy);
+}
+
+.left-action-tab:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-main);
+}
+
+.left-action-tab.is-active {
+  background: rgba(230, 194, 107, 0.18);
+  color: var(--accent-gold-strong);
+  border-color: rgba(230, 194, 107, 0.48);
+  text-shadow: 0 0 10px rgba(230, 194, 107, 0.35);
+}
+
+/* Top-right chrome buttons (チャット / 設定 / 退出) */
+.table-chrome-btn {
+  background: rgba(8, 15, 29, 0.64);
+  color: var(--text-main);
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transition:
+    background 0.2s var(--ease-snappy),
+    border-color 0.2s var(--ease-snappy),
+    transform 0.2s var(--ease-snappy);
+}
+
+.table-chrome-btn:hover {
+  background: rgba(230, 194, 107, 0.14);
+  border-color: rgba(230, 194, 107, 0.42);
+  transform: translateY(-1px);
+}
+
+.table-chrome-leave:hover {
+  background: rgba(224, 90, 90, 0.18);
+  border-color: rgba(224, 90, 90, 0.50);
+  color: #ffb8b8;
+}
+
+/* Subtle warm glow under self hand when it's your turn */
+.seat-box.is-turn .hand-area {
+  filter: drop-shadow(0 0 14px rgba(230, 194, 107, 0.18));
+}

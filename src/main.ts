@@ -28,6 +28,7 @@ import {
   renderZakaStatusBanner,
 } from './ui/zakaView';
 import './ui/refine.css';
+import './ui/redesign.css';
 import { isCpuPlayerId } from './cpu/player';
 import {
   ClientSession,
